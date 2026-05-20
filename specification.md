@@ -1,10 +1,11 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.4 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.5 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
-BPSK/QPSK detection in the unknown-signal classifier. Validated on
-real RTL-SDR hardware end-to-end.
+BPSK/QPSK detection in the unknown-signal classifier; v0.1.5 added
+`baseline list/show/clear` CLI for inspecting and managing saved
+snapshots. Validated on real RTL-SDR hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -48,14 +49,16 @@ What works today:
   detects alternative installs (PATH shadows + Homebrew copies that
   haven't been symlinked into PATH).
 - CLI: `scan`, `devices`, `ranges`, `doctor`, `capture`, `analyze`,
-  `library list/show/add/remove`. `library add --from-capture <cf32>`
-  reads the sidecar, runs the analyzer, and pre-fills match fields.
+  `library list/show/add/remove`, `baseline list/show/clear`.
+  `library add --from-capture <cf32>` reads the sidecar, runs the
+  analyzer, and pre-fills match fields. `baseline list` flags stale
+  vs. fresh snapshots against `storage.baseline_max_age_s`.
 - **Persistent baselines**: ScannerAgent writes a `.npz` per
   (range, device) every `baseline_save_interval_s` (default 5 min)
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **145 unit tests**, all passing, no hardware required.
+- **160 unit tests**, all passing, no hardware required.
 
 What's deferred:
 
@@ -885,7 +888,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4
+### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -912,6 +915,12 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   residual carrier that would otherwise win. CW is rejected by
   requiring the order-M peak to be ≥ 4× more concentrated than the
   order-1 baseline.
+- **`riotduck baseline list/show/clear` CLI.** Scans
+  `storage.baselines_dir`, marks snapshots as fresh / warming /
+  stale / no-ts, prints per-snapshot bin / state stats on `show`,
+  and supports targeted deletion (`--range`, `--device`, `--all`,
+  `--dry-run`). The `--all` flag is required when neither filter
+  is set, so a typo can't nuke the entire directory.
 
 ### What I'd tackle next, in rough order
 

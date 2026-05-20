@@ -380,6 +380,207 @@ def analyze(ctx: click.Context, iq_path: str, samp_rate: float | None,
 
 
 @main.group()
+def baseline() -> None:
+    """Inspect and manage persisted baselines (the .npz snapshots
+    ScannerAgents write under `storage.baselines_dir`)."""
+
+
+def _resolve_baselines_dir(ctx: click.Context, explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    cfg_path = ctx.obj.get("config_path") if ctx.obj else None
+    try:
+        cfg = _resolve_config(cfg_path) if cfg_path else None
+    except Exception:
+        cfg = None
+    if cfg is not None:
+        return Path(cfg.storage.baselines_dir)
+    return Path("baselines")
+
+
+def _resolve_max_age_s(ctx: click.Context) -> float:
+    cfg_path = ctx.obj.get("config_path") if ctx.obj else None
+    try:
+        cfg = _resolve_config(cfg_path) if cfg_path else None
+    except Exception:
+        cfg = None
+    return cfg.storage.baseline_max_age_s if cfg is not None else 24 * 3600.0
+
+
+def _fmt_age(age_s: float | None) -> str:
+    if age_s is None:
+        return "[red]?[/red]"
+    if age_s < 60:
+        return f"{age_s:.0f}s"
+    if age_s < 3600:
+        return f"{age_s/60:.1f}m"
+    if age_s < 86400:
+        return f"{age_s/3600:.1f}h"
+    return f"{age_s/86400:.1f}d"
+
+
+@baseline.command("list")
+@click.option("--path", "dir_path", default=None,
+              help="Baselines dir; default from config (storage.baselines_dir).")
+@click.pass_context
+def baseline_list(ctx: click.Context, dir_path: str | None) -> None:
+    """List saved baseline snapshots with freshness."""
+    from riotduck.storage.baselines import list_baselines
+    d = _resolve_baselines_dir(ctx, dir_path)
+    infos = list_baselines(d)
+    if not infos:
+        console.print(f"[yellow]no baselines saved[/yellow] under {d}")
+        return
+    max_age = _resolve_max_age_s(ctx)
+    t = Table(title=f"baselines — {d}")
+    t.add_column("range")
+    t.add_column("device")
+    t.add_column("age")
+    t.add_column("status")
+    t.add_column("bins")
+    t.add_column("filled/window")
+    t.add_column("range (MHz)")
+    t.add_column("size")
+    for info in infos:
+        if info.age_s is None:
+            status = "[red]no ts[/red]"
+        elif info.age_s > max_age:
+            status = "[yellow]stale[/yellow]"
+        elif info.ring_filled < info.window_size:
+            status = "[cyan]warming[/cyan]"
+        else:
+            status = "[green]fresh[/green]"
+        if info.f_start_hz is not None and info.f_end_hz is not None:
+            freq_range = f"{info.f_start_hz/1e6:.3f}–{info.f_end_hz/1e6:.3f}"
+        else:
+            freq_range = "-"
+        kb = info.size_bytes / 1024.0
+        size_s = f"{kb:.0f}K" if kb < 1024 else f"{kb/1024:.1f}M"
+        t.add_row(
+            info.range_slug, info.device_slug or "-",
+            _fmt_age(info.age_s), status,
+            str(info.n_bins),
+            f"{info.ring_filled}/{info.window_size}",
+            freq_range, size_s,
+        )
+    console.print(t)
+
+
+@baseline.command("show")
+@click.argument("range_name")
+@click.option("--device", "device_serial", default=None,
+              help="Disambiguate when multiple devices saved this range.")
+@click.option("--path", "dir_path", default=None,
+              help="Baselines dir; default from config.")
+@click.pass_context
+def baseline_show(
+    ctx: click.Context, range_name: str, device_serial: str | None,
+    dir_path: str | None,
+) -> None:
+    """Show full detail for one saved baseline."""
+    import numpy as np
+    from riotduck.storage.baselines import find_baselines, load_baseline
+    d = _resolve_baselines_dir(ctx, dir_path)
+    matches = find_baselines(d, range_name=range_name, device_serial=device_serial)
+    if not matches:
+        console.print(
+            f"[red]no baseline[/red] matching range={range_name!r}"
+            + (f" device={device_serial!r}" if device_serial else "")
+            + f" in {d}"
+        )
+        sys.exit(1)
+    if len(matches) > 1 and device_serial is None:
+        console.print(
+            f"[yellow]{len(matches)} baselines[/yellow] match range "
+            f"{range_name!r}; specify --device to pick one:"
+        )
+        for m in matches:
+            console.print(f"  - {m.device_slug}")
+        sys.exit(1)
+    info = matches[0]
+    snap = load_baseline(info.path)
+    if snap is None:
+        console.print(f"[red]failed to load[/red] {info.path}")
+        sys.exit(1)
+    console.print(f"[bold]{info.range_slug}[/bold] @ device {info.device_slug or '?'}")
+    console.print(f"  file:           {info.path}")
+    console.print(f"  saved:          {_fmt_age(info.age_s)} ago")
+    console.print(f"  bins:           {info.n_bins}")
+    if info.f_start_hz is not None and info.f_end_hz is not None:
+        bin_hz = (info.f_end_hz - info.f_start_hz) / max(info.n_bins - 1, 1)
+        console.print(
+            f"  freq range:     {info.f_start_hz/1e6:.4f} – "
+            f"{info.f_end_hz/1e6:.4f} MHz  (bin ≈ {bin_hz/1e3:.2f} kHz)"
+        )
+    console.print(f"  window filled:  {info.ring_filled}/{info.window_size}")
+    median = snap.get("median_dbfs")
+    mad = snap.get("mad_dbfs")
+    if median is not None and median.size:
+        console.print(
+            f"  median dBFS:    min={float(np.min(median)):.1f}  "
+            f"med={float(np.median(median)):.1f}  "
+            f"max={float(np.max(median)):.1f}"
+        )
+    if mad is not None and mad.size:
+        console.print(
+            f"  MAD dBFS:       min={float(np.min(mad)):.2f}  "
+            f"med={float(np.median(mad)):.2f}  "
+            f"max={float(np.max(mad)):.2f}"
+        )
+    state = snap.get("state")
+    if state is not None and state.size:
+        n_present = int(np.sum(state == 3))      # S_PRESENT
+        n_absent = int(np.sum(state == 1))       # S_ABSENT
+        n_warmup = int(np.sum(state == 0))       # S_WARMUP
+        console.print(
+            f"  bin states:     PRESENT={n_present}  ABSENT={n_absent}  "
+            f"WARMUP={n_warmup}"
+        )
+
+
+@baseline.command("clear")
+@click.option("--range", "range_name", default=None,
+              help="Only clear baselines for this range.")
+@click.option("--device", "device_serial", default=None,
+              help="Only clear baselines for this device.")
+@click.option("--all", "clear_all", is_flag=True,
+              help="Confirm clearing everything (required when no --range/--device).")
+@click.option("--path", "dir_path", default=None,
+              help="Baselines dir; default from config.")
+@click.option("--dry-run", is_flag=True, help="Show what would be deleted, don't delete.")
+@click.pass_context
+def baseline_clear(
+    ctx: click.Context, range_name: str | None, device_serial: str | None,
+    clear_all: bool, dir_path: str | None, dry_run: bool,
+) -> None:
+    """Delete saved baseline snapshots."""
+    from riotduck.storage.baselines import find_baselines, list_baselines
+    d = _resolve_baselines_dir(ctx, dir_path)
+    if range_name or device_serial:
+        targets = find_baselines(d, range_name=range_name, device_serial=device_serial)
+    else:
+        if not clear_all:
+            console.print(
+                "[red]refusing to clear all baselines[/red] without --all "
+                "(or pass --range / --device)."
+            )
+            sys.exit(2)
+        targets = list_baselines(d)
+    if not targets:
+        console.print("[yellow]no matching baselines[/yellow]")
+        return
+    for info in targets:
+        if dry_run:
+            console.print(f"[dim]would delete[/dim] {info.path}")
+        else:
+            try:
+                info.path.unlink()
+                console.print(f"[red]deleted[/red] {info.path}")
+            except OSError as e:
+                console.print(f"[red]failed to delete {info.path}: {e}[/red]")
+
+
+@main.group()
 def library() -> None:
     """Inspect the user-curated fingerprint library."""
 
