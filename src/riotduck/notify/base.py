@@ -174,17 +174,22 @@ class WebhookSink(NotificationSink):
                 logger.warning("webhook {} failed: {}", self.url, e)
 
 
-_REGISTRY: dict[str, type[NotificationSink]] = {
-    "stdout": StdoutSink,
-    "jsonl": JsonlSink,
-    "webhook": WebhookSink,
-}
+def _registry() -> dict[str, type[NotificationSink]]:
+    # Lazy import so importing notify.base doesn't pull sqlite3.
+    from riotduck.notify.sqlite import SqliteSink
+    return {
+        "stdout": StdoutSink,
+        "jsonl": JsonlSink,
+        "sqlite": SqliteSink,
+        "webhook": WebhookSink,
+    }
 
 
 def build_sinks(configs: list[NotifySink]) -> list[NotificationSink]:
+    registry = _registry()
     out: list[NotificationSink] = []
     for c in configs:
-        cls = _REGISTRY.get(c.sink)
+        cls = registry.get(c.sink)
         if cls is None:
             logger.warning("unknown notify sink: {}", c.sink)
             continue

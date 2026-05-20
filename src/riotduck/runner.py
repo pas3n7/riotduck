@@ -95,6 +95,11 @@ async def run_scan(config: Config) -> None:
         )
 
     sinks = build_sinks(config.notify)
+    # Apply storage-derived runtime knobs the NotifySink schema doesn't
+    # carry (retention lives under storage.retain_events_days).
+    for s in sinks:
+        if s.name == "sqlite":
+            s.retention_days = float(config.storage.retain_events_days)
     sink_tasks = [asyncio.create_task(s.run(bus), name=f"sink:{s.name}") for s in sinks]
 
     agents: list = list(scanner_agents)

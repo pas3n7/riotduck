@@ -43,6 +43,10 @@ notify:
   - sink: stdout
   - sink: jsonl
     path: events.jsonl
+  - sink: sqlite
+    # Defaults to storage.db_path. Retention follows
+    # storage.retain_events_days (sweeps hourly).
+    path: riotduck.db
 
 storage:
   db_path: riotduck.db

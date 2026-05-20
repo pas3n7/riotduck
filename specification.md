@@ -1,11 +1,12 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.5 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.6 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
 BPSK/QPSK detection in the unknown-signal classifier; v0.1.5 added
-`baseline list/show/clear` CLI for inspecting and managing saved
-snapshots. Validated on real RTL-SDR hardware end-to-end.
+`baseline list/show/clear`; v0.1.6 added a SQLite event store sink
+plus a `riotduck events list/show` query CLI. Validated on real
+RTL-SDR hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -40,25 +41,29 @@ What works today:
     entries matched against the analyzer's output. Hits publish a
     second `Identification(source="library")`; misses include a
     paste-ready candidate YAML block in the report.
-- Notification sinks: stdout, JSONL, webhook. Single-drain-per-
-  subscription pattern (regression-tested against a previous bug
-  where `identification` events were silently dropped).
+- Notification sinks: stdout, JSONL, **SQLite**, webhook. Single-
+  drain-per-subscription pattern (regression-tested against a
+  previous bug where `identification` events were silently dropped).
+  The SQLite sink writes detections / identifications / analysis
+  reports into indexed tables with a configurable retention sweeper.
 - Synthetic SDR backend with configurable emitters — the full
   pipeline runs end-to-end without hardware.
 - `riotduck doctor` performs a real version check on rtl_433 and
   detects alternative installs (PATH shadows + Homebrew copies that
   haven't been symlinked into PATH).
 - CLI: `scan`, `devices`, `ranges`, `doctor`, `capture`, `analyze`,
-  `library list/show/add/remove`, `baseline list/show/clear`.
-  `library add --from-capture <cf32>` reads the sidecar, runs the
-  analyzer, and pre-fills match fields. `baseline list` flags stale
-  vs. fresh snapshots against `storage.baseline_max_age_s`.
+  `library list/show/add/remove`, `baseline list/show/clear`,
+  `events list/show`. `library add --from-capture <cf32>` reads the
+  sidecar, runs the analyzer, and pre-fills match fields. `baseline
+  list` flags stale vs. fresh snapshots against
+  `storage.baseline_max_age_s`. `events list` queries the SQLite
+  store with `--type`, `--range`, `--min-snr`, `--since` filters.
 - **Persistent baselines**: ScannerAgent writes a `.npz` per
   (range, device) every `baseline_save_interval_s` (default 5 min)
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **160 unit tests**, all passing, no hardware required.
+- **172 unit tests**, all passing, no hardware required.
 
 What's deferred:
 
@@ -70,7 +75,6 @@ What's deferred:
   device reassignment (Phase 4). Today, one ScannerAgent per device
   sweeps every range and captures inline; dedup is per-agent and
   library lookup is per-agent.
-- SQLite event store (JSONL sink covers durable logging).
 - Web dashboard (Phase 5).
 
 ### Verified against a real unknown emitter
@@ -888,7 +892,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5
+### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -921,6 +925,15 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   and supports targeted deletion (`--range`, `--device`, `--all`,
   `--dry-run`). The `--all` flag is required when neither filter
   is set, so a typo can't nuke the entire directory.
+- **SQLite event store sink + `events` CLI.** Adds `sqlite` as a
+  notify sink, writing detections / identifications / analysis
+  reports into indexed tables; WAL mode so the query CLI can read
+  while the scanner writes. Retention is driven by
+  `storage.retain_events_days` — a background sweeper runs at
+  startup and hourly. `events list` accepts `--type / --range /
+  --min-snr / --since / --limit` filters; `events show <id>` (or
+  8-char prefix) prints the full join of detection + every
+  identification + every analysis report for that detection.
 
 ### What I'd tackle next, in rough order
 

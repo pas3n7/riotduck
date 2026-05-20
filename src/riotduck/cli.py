@@ -581,6 +581,197 @@ def baseline_clear(
 
 
 @main.group()
+def events() -> None:
+    """Query the SQLite event store written by the `sqlite` notify
+    sink (detections, identifications, analysis reports)."""
+
+
+def _resolve_events_db_path(ctx: click.Context, explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    cfg_path = ctx.obj.get("config_path") if ctx.obj else None
+    try:
+        cfg = _resolve_config(cfg_path) if cfg_path else None
+    except Exception:
+        cfg = None
+    # Prefer storage.db_path; the sqlite sink uses it by default.
+    if cfg is not None:
+        # If a sqlite NotifySink is configured with an explicit path, prefer
+        # that — it's what's actually being written to.
+        for s in cfg.notify:
+            if s.sink == "sqlite" and s.path:
+                return Path(s.path)
+        return Path(cfg.storage.db_path)
+    return Path("riotduck.db")
+
+
+def _fmt_ts(ts: float) -> str:
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+@events.command("list")
+@click.option("--db", "db_path", default=None, help="Events DB path; default from config.")
+@click.option("--type", "type_filter", default=None,
+              help="Filter: appearance / disappearance.")
+@click.option("--range", "range_filter", default=None, help="Filter by range_name.")
+@click.option("--min-snr", type=float, default=None, help="Drop rows below this SNR.")
+@click.option("--since", "since_days", type=float, default=None,
+              help="Only events in the last N days.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.pass_context
+def events_list(  # noqa: PLR0913
+    ctx: click.Context, db_path: str | None, type_filter: str | None,
+    range_filter: str | None, min_snr: float | None,
+    since_days: float | None, limit: int,
+) -> None:
+    """List recent detections with their identification + analysis (if any)."""
+    import sqlite3
+    p = _resolve_events_db_path(ctx, db_path)
+    if not p.exists():
+        console.print(f"[red]events DB not found:[/red] {p}")
+        sys.exit(1)
+    conn = sqlite3.connect(str(p))
+    conn.row_factory = sqlite3.Row
+
+    where: list[str] = []
+    args: list = []
+    if type_filter:
+        where.append("type = ?")
+        args.append(type_filter)
+    if range_filter:
+        where.append("range_name = ?")
+        args.append(range_filter)
+    if min_snr is not None:
+        where.append("snr_db >= ?")
+        args.append(min_snr)
+    if since_days is not None:
+        import time as _t
+        where.append("ts >= ?")
+        args.append(_t.time() - since_days * 86400.0)
+    sql = "SELECT * FROM detections"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY ts DESC LIMIT ?"
+    args.append(limit)
+
+    rows = list(conn.execute(sql, args))
+    if not rows:
+        console.print("[yellow]no matching detections[/yellow]")
+        return
+
+    # Annotate with rtl_433 / library identification + analysis if present.
+    t = Table(title=f"detections ({len(rows)})  —  {p}")
+    t.add_column("when")
+    t.add_column("type")
+    t.add_column("range")
+    t.add_column("center (MHz)")
+    t.add_column("snr (dB)")
+    t.add_column("ID")
+    t.add_column("mod")
+    t.add_column("det id")
+    for r in rows:
+        ids = list(conn.execute(
+            "SELECT source, device_class, confidence FROM identifications "
+            "WHERE detection_id = ? ORDER BY ts",
+            (r["id"],),
+        ))
+        ar = conn.execute(
+            "SELECT modulation FROM analysis_reports WHERE detection_id = ? "
+            "ORDER BY ts DESC LIMIT 1",
+            (r["id"],),
+        ).fetchone()
+        id_summary = "-"
+        for ident in ids:
+            if ident["device_class"]:
+                id_summary = f"{ident['source']}:{ident['device_class']}"
+                break
+        if id_summary == "-" and ids:
+            id_summary = f"{ids[0]['source']}:?"
+        t.add_row(
+            _fmt_ts(r["ts"]),
+            "^" if r["type"] == "appearance" else "v",
+            r["range_name"],
+            f"{r['center_hz']/1e6:.4f}",
+            f"{r['snr_db']:.1f}",
+            id_summary,
+            (ar["modulation"] if ar and ar["modulation"] else "-"),
+            r["id"][:8],
+        )
+    console.print(t)
+
+
+@events.command("show")
+@click.argument("detection_id")
+@click.option("--db", "db_path", default=None, help="Events DB path; default from config.")
+@click.pass_context
+def events_show(ctx: click.Context, detection_id: str, db_path: str | None) -> None:
+    """Show full detail for one detection (accepts the 8-char prefix)."""
+    import json as _json
+    import sqlite3
+    p = _resolve_events_db_path(ctx, db_path)
+    if not p.exists():
+        console.print(f"[red]events DB not found:[/red] {p}")
+        sys.exit(1)
+    conn = sqlite3.connect(str(p))
+    conn.row_factory = sqlite3.Row
+
+    rows = list(conn.execute(
+        "SELECT * FROM detections WHERE id = ? OR id LIKE ?",
+        (detection_id, detection_id + "%"),
+    ))
+    if not rows:
+        console.print(f"[red]no detection matching {detection_id!r}[/red] in {p}")
+        sys.exit(1)
+    if len(rows) > 1:
+        console.print(f"[yellow]ambiguous prefix[/yellow] — {len(rows)} matches:")
+        for r in rows:
+            console.print(f"  - {r['id']}")
+        sys.exit(1)
+    d = rows[0]
+    console.print(f"[bold]{d['id']}[/bold]  ({d['type']})")
+    console.print(f"  when:       {_fmt_ts(d['ts'])}")
+    console.print(f"  range:      {d['range_name']}")
+    console.print(f"  device:     {d['device_serial']}")
+    console.print(f"  center:     {d['center_hz']/1e6:.6f} MHz")
+    console.print(f"  bw:         {d['bw_hz']/1e3:.2f} kHz")
+    console.print(f"  power:      {d['power_dbfs']:.1f} dBFS")
+    console.print(f"  snr:        {d['snr_db']:.1f} dB")
+    if d["iq_path"]:
+        console.print(f"  iq:         {d['iq_path']}")
+
+    ids = list(conn.execute(
+        "SELECT * FROM identifications WHERE detection_id = ? ORDER BY ts",
+        (d["id"],),
+    ))
+    if ids:
+        console.print("\n[bold]identifications[/bold]")
+        for i in ids:
+            cls = i["device_class"] or "[dim](no match)[/dim]"
+            console.print(
+                f"  - {i['source']:8s}  {cls}  "
+                f"conf={i['confidence']:.2f}  ts={_fmt_ts(i['ts'])}"
+            )
+            decoded = _json.loads(i["decoded_json"]) if i["decoded_json"] else {}
+            for k, v in list(decoded.items())[:6]:
+                console.print(f"      {k}={v}")
+
+    ars = list(conn.execute(
+        "SELECT * FROM analysis_reports WHERE detection_id = ? ORDER BY ts",
+        (d["id"],),
+    ))
+    if ars:
+        console.print("\n[bold]analysis reports[/bold]")
+        for a in ars:
+            console.print(
+                f"  - mod={a['modulation']}  bw_3dB={a['bw_3db_hz']}  "
+                f"sym_rate={a['symbol_rate_hz']}  ts={_fmt_ts(a['ts'])}"
+            )
+            if a["notes"]:
+                console.print(f"      notes: {a['notes']}")
+
+
+@main.group()
 def library() -> None:
     """Inspect the user-curated fingerprint library."""
 

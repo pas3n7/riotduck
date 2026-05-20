@@ -149,7 +149,7 @@ class NotifyFilter(BaseModel):
 
 
 class NotifySink(BaseModel):
-    sink: Literal["stdout", "jsonl", "webhook", "syslog"]
+    sink: Literal["stdout", "jsonl", "sqlite", "webhook", "syslog"]
     path: str | None = None
     url: str | None = None
     host: str | None = None
