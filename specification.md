@@ -1,12 +1,14 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.6 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.7 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
 BPSK/QPSK detection in the unknown-signal classifier; v0.1.5 added
 `baseline list/show/clear`; v0.1.6 added a SQLite event store sink
-plus a `riotduck events list/show` query CLI. Validated on real
-RTL-SDR hardware end-to-end.
+plus a `riotduck events list/show` query CLI; v0.1.7 added
+`library import/export` so libraries can be merged across machines
+or shared via a bundle file. Validated on real RTL-SDR hardware
+end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -52,18 +54,21 @@ What works today:
   detects alternative installs (PATH shadows + Homebrew copies that
   haven't been symlinked into PATH).
 - CLI: `scan`, `devices`, `ranges`, `doctor`, `capture`, `analyze`,
-  `library list/show/add/remove`, `baseline list/show/clear`,
-  `events list/show`. `library add --from-capture <cf32>` reads the
-  sidecar, runs the analyzer, and pre-fills match fields. `baseline
-  list` flags stale vs. fresh snapshots against
-  `storage.baseline_max_age_s`. `events list` queries the SQLite
-  store with `--type`, `--range`, `--min-snr`, `--since` filters.
+  `library list/show/add/remove/import/export`,
+  `baseline list/show/clear`, `events list/show`.
+  `library add --from-capture <cf32>` reads the sidecar, runs the
+  analyzer, and pre-fills match fields. `library import` merges
+  another YAML with merge/replace/strict modes and an optional
+  `--prefix` to namespace incoming ids. `baseline list` flags
+  stale vs. fresh snapshots against `storage.baseline_max_age_s`.
+  `events list` queries the SQLite store with `--type`, `--range`,
+  `--min-snr`, `--since` filters.
 - **Persistent baselines**: ScannerAgent writes a `.npz` per
   (range, device) every `baseline_save_interval_s` (default 5 min)
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **172 unit tests**, all passing, no hardware required.
+- **184 unit tests**, all passing, no hardware required.
 
 What's deferred:
 
@@ -847,8 +852,6 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
 - Cross-agent dedup + cross-agent library lookup (today both are
   per-agent; multi-SDR scanning overlapping ranges can publish
   duplicates).
-- `riotduck library import/export` subcommands. (`add`/`remove`
-  shipped in v0.1.2.)
 
 ### Phase 5 — Polish
 - SQLite event store with retention policies.
@@ -892,7 +895,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6
+### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -934,6 +937,13 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   --min-snr / --since / --limit` filters; `events show <id>` (or
   8-char prefix) prints the full join of detection + every
   identification + every analysis report for that detection.
+- **`library import/export` CLI.** `import` merges another YAML
+  into the current library with three conflict modes (merge / replace
+  / strict), an optional `--prefix` to namespace ids, `--tag` to
+  stamp incoming entries, and `--dry-run`. `export` dumps the whole
+  library (or a `--tag` / `--id` filtered subset) to a portable
+  bundle. The two together close the loop for sharing curated
+  fingerprints between machines or backing up a working library.
 
 ### What I'd tackle next, in rough order
 

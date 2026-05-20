@@ -218,3 +218,195 @@ def test_library_remove_missing(tmp_path: Path):
     r = CliRunner().invoke(main, ["library", "remove", "ghost", "--path", str(p)])
     assert r.exit_code == 1
     assert "no entry" in r.output
+
+
+# ---------- import / export ----------
+
+SAMPLE_SECOND = dedent(
+    """
+    entries:
+      - id: gamma
+        match:
+          center_hz: 868e+6
+          modulation: FSK
+      - id: alpha
+        name: "Override alpha"
+        match:
+          center_hz: 433.5e+6
+          modulation: OOK
+    """
+)
+
+
+def test_library_import_merge_skips_existing(tmp_path: Path):
+    """Default mode keeps existing entries; only truly-new ids are added."""
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--path", str(dst),
+    ])
+    assert r.exit_code == 0, r.output
+    assert "added=1" in r.output
+    assert "skipped=1" in r.output
+    lib = Library.load(dst)
+    # alpha kept its original name (not overwritten).
+    assert lib.get("alpha").match.center_hz == 433.92e6
+    assert lib.get("gamma") is not None
+
+
+def test_library_import_replace_overwrites(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--mode", "replace",
+        "--path", str(dst),
+    ])
+    assert r.exit_code == 0, r.output
+    assert "replaced=1" in r.output
+    lib = Library.load(dst)
+    # alpha was overwritten with the source value.
+    assert lib.get("alpha").match.center_hz == 433.5e6
+    assert lib.get("alpha").name == "Override alpha"
+
+
+def test_library_import_strict_fails_on_conflict(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--mode", "strict",
+        "--path", str(dst),
+    ])
+    assert r.exit_code == 1
+    assert "id conflict" in r.output
+    # Nothing was written.
+    assert Library.load(dst).get("gamma") is None
+
+
+def test_library_import_prefix_avoids_conflict(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--prefix", "lab-",
+        "--path", str(dst),
+    ])
+    assert r.exit_code == 0
+    assert "added=2" in r.output
+    lib = Library.load(dst)
+    assert lib.get("lab-alpha") is not None
+    assert lib.get("lab-gamma") is not None
+    # Original alpha untouched.
+    assert lib.get("alpha").name == "Alpha device"
+
+
+def test_library_import_extra_tag(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text("entries: []\n")
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--tag", "imported",
+        "--path", str(dst),
+    ])
+    assert r.exit_code == 0
+    lib = Library.load(dst)
+    assert "imported" in lib.get("gamma").tags
+
+
+def test_library_import_dry_run_does_not_write(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "more.yaml"
+    src.write_text(SAMPLE_SECOND)
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--dry-run", "--path", str(dst),
+    ])
+    assert r.exit_code == 0
+    assert "would import" in r.output
+    assert Library.load(dst).get("gamma") is None     # untouched
+
+
+def test_library_import_empty_source(tmp_path: Path):
+    dst = tmp_path / "lib.yaml"
+    dst.write_text(SAMPLE)
+    src = tmp_path / "empty.yaml"
+    src.write_text("entries: []\n")
+    r = CliRunner().invoke(main, [
+        "library", "import", str(src), "--path", str(dst),
+    ])
+    assert r.exit_code == 0
+    assert "no entries" in r.output
+
+
+def test_library_export_full(tmp_path: Path):
+    src = tmp_path / "lib.yaml"
+    src.write_text(SAMPLE)
+    out = tmp_path / "out.yaml"
+    r = CliRunner().invoke(main, [
+        "library", "export", str(out), "--path", str(src),
+    ])
+    assert r.exit_code == 0, r.output
+    assert out.exists()
+    reloaded = Library.load(out)
+    assert {e.id for e in reloaded.entries} == {"alpha", "beta"}
+
+
+def test_library_export_tag_filter(tmp_path: Path):
+    src = tmp_path / "lib.yaml"
+    src.write_text(SAMPLE)
+    out = tmp_path / "out.yaml"
+    r = CliRunner().invoke(main, [
+        "library", "export", str(out), "--tag", "ook", "--path", str(src),
+    ])
+    assert r.exit_code == 0
+    reloaded = Library.load(out)
+    # SAMPLE: alpha has tags [test, ook]; beta has no tags.
+    assert [e.id for e in reloaded.entries] == ["alpha"]
+
+
+def test_library_export_id_filter(tmp_path: Path):
+    src = tmp_path / "lib.yaml"
+    src.write_text(SAMPLE)
+    out = tmp_path / "out.yaml"
+    r = CliRunner().invoke(main, [
+        "library", "export", str(out), "--id", "beta", "--path", str(src),
+    ])
+    assert r.exit_code == 0
+    reloaded = Library.load(out)
+    assert [e.id for e in reloaded.entries] == ["beta"]
+
+
+def test_library_export_no_match_errors(tmp_path: Path):
+    src = tmp_path / "lib.yaml"
+    src.write_text(SAMPLE)
+    r = CliRunner().invoke(main, [
+        "library", "export", str(tmp_path / "out.yaml"),
+        "--tag", "no-such-tag", "--path", str(src),
+    ])
+    assert r.exit_code == 1
+    assert "no entries match" in r.output
+
+
+def test_library_roundtrip_import_export(tmp_path: Path):
+    """Export from one lib, import to another, contents preserved."""
+    src = tmp_path / "lib.yaml"
+    src.write_text(SAMPLE)
+    bundle = tmp_path / "bundle.yaml"
+    fresh = tmp_path / "fresh.yaml"
+    fresh.write_text("entries: []\n")
+
+    CliRunner().invoke(main,
+        ["library", "export", str(bundle), "--path", str(src)])
+    CliRunner().invoke(main,
+        ["library", "import", str(bundle), "--path", str(fresh)])
+
+    src_lib = Library.load(src)
+    fresh_lib = Library.load(fresh)
+    assert {e.id for e in src_lib.entries} == {e.id for e in fresh_lib.entries}

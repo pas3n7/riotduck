@@ -986,5 +986,129 @@ def library_show(ctx: click.Context, entry_id: str, path: str | None) -> None:
         console.print(f"  sym_rate:    {m.symbol_rate_hz:.0f} Hz  (± {m.symbol_rate_tolerance_hz:.0f} Hz)")
 
 
+@library.command("import")
+@click.argument("src_path", type=click.Path(exists=True))
+@click.option("--mode", type=click.Choice(["merge", "replace", "strict"]),
+              default="merge", show_default=True,
+              help="merge=skip duplicates, replace=overwrite, strict=fail on conflict.")
+@click.option("--prefix", default="",
+              help="Prepend this string to imported ids (e.g. 'lab-').")
+@click.option("--tag", "extra_tags", multiple=True,
+              help="Tag to add to every imported entry (repeatable).")
+@click.option("--dry-run", is_flag=True, help="Show what would change, don't write.")
+@click.option("--path", default=None, help="Destination library YAML; default from config.")
+@click.pass_context
+def library_import(  # noqa: PLR0913
+    ctx: click.Context, src_path: str, mode: str, prefix: str,
+    extra_tags: tuple[str, ...], dry_run: bool, path: str | None,
+) -> None:
+    """Merge entries from another library YAML into this one.
+
+    Conflict resolution:
+
+    \b
+      --mode=merge   (default) keep existing entry, skip the import
+      --mode=replace overwrite existing entry with the import
+      --mode=strict  fail with exit-1 if any id conflicts
+    """
+    from riotduck.library import Library, LibraryEntry
+    dst_path = _resolve_library_path(ctx, path)
+    src = Library.load(src_path)
+    dst = Library.load(dst_path)
+
+    if len(src) == 0:
+        console.print(f"[yellow]source library has no entries[/yellow] ({src_path})")
+        return
+
+    added: list[str] = []
+    replaced: list[str] = []
+    skipped: list[str] = []
+
+    if mode == "strict":
+        conflicts = [
+            (prefix + e.id) for e in src.entries
+            if dst.get(prefix + e.id) is not None
+        ]
+        if conflicts:
+            console.print(
+                f"[red]id conflict[/red] in --mode=strict: "
+                f"{', '.join(conflicts[:5])}"
+                + (f" (+{len(conflicts)-5} more)" if len(conflicts) > 5 else "")
+            )
+            sys.exit(1)
+
+    for entry in src.entries:
+        new_id = prefix + entry.id
+        merged_tags = list(dict.fromkeys([*entry.tags, *extra_tags]))
+        new_entry = LibraryEntry(
+            id=new_id, name=entry.name, notes=entry.notes,
+            tags=merged_tags, match=entry.match,
+        )
+        if dst.get(new_id) is not None:
+            if mode == "replace":
+                dst.entries = [e for e in dst.entries if e.id != new_id]
+                dst._by_id.pop(new_id, None)
+                dst.entries.append(new_entry)
+                dst._by_id[new_id] = new_entry
+                replaced.append(new_id)
+            else:  # merge — skip
+                skipped.append(new_id)
+                continue
+        else:
+            dst.entries.append(new_entry)
+            dst._by_id[new_id] = new_entry
+            added.append(new_id)
+
+    summary = (
+        f"added={len(added)} replaced={len(replaced)} skipped={len(skipped)}"
+    )
+    if dry_run:
+        console.print(f"[dim]would import:[/dim] {summary}")
+        for kind, items in (("add", added), ("replace", replaced),
+                            ("skip", skipped)):
+            for i in items[:10]:
+                console.print(f"  [{kind}] {i}")
+            if len(items) > 10:
+                console.print(f"  ... (+{len(items)-10} more {kind})")
+        return
+
+    dst.save(dst_path)
+    console.print(f"[green]imported[/green] from {src_path} → {dst_path}: {summary}")
+
+
+@library.command("export")
+@click.argument("dst_path", type=click.Path())
+@click.option("--tag", "tag_filter", multiple=True,
+              help="Only export entries with this tag (repeatable, OR-matched).")
+@click.option("--id", "id_filter", multiple=True,
+              help="Only export these specific entry ids.")
+@click.option("--path", default=None, help="Source library YAML; default from config.")
+@click.pass_context
+def library_export(
+    ctx: click.Context, dst_path: str, tag_filter: tuple[str, ...],
+    id_filter: tuple[str, ...], path: str | None,
+) -> None:
+    """Dump the library (or a filtered subset) to another YAML file."""
+    from riotduck.library import Library
+    src_path = _resolve_library_path(ctx, path)
+    src = Library.load(src_path)
+    selected = src.entries
+    if id_filter:
+        wanted = set(id_filter)
+        selected = [e for e in selected if e.id in wanted]
+    if tag_filter:
+        wanted_tags = set(tag_filter)
+        selected = [e for e in selected if wanted_tags.intersection(e.tags)]
+    if not selected:
+        console.print("[yellow]no entries match the filter[/yellow]")
+        sys.exit(1)
+    out = Library(entries=selected)
+    out.save(dst_path)
+    console.print(
+        f"[green]exported[/green] {len(selected)} entr"
+        f"{'y' if len(selected) == 1 else 'ies'} → {dst_path}"
+    )
+
+
 if __name__ == "__main__":
     main()
