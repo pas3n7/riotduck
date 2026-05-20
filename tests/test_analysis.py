@@ -55,6 +55,37 @@ def gen_fsk(samp_rate: float, freq_offset_hz: float, deviation_hz: float,
     return (amp * np.exp(1j * phase)).astype(np.complex64)
 
 
+def gen_bpsk(samp_rate: float, freq_offset_hz: float, symbol_rate: float,
+             duration_s: float, amp: float = 0.5, seed: int = 0) -> np.ndarray:
+    """NRZ BPSK: random ±1 symbols modulating a carrier at offset."""
+    rng = np.random.default_rng(seed)
+    n = int(samp_rate * duration_s)
+    t = np.arange(n) / samp_rate
+    sps = max(1, int(samp_rate / symbol_rate))
+    n_syms = n // sps + 1
+    syms = rng.choice([-1.0 + 0.0j, 1.0 + 0.0j], size=n_syms).astype(np.complex64)
+    upsampled = np.repeat(syms, sps)[:n]
+    carrier = np.exp(2j * np.pi * freq_offset_hz * t).astype(np.complex64)
+    return (amp * upsampled * carrier).astype(np.complex64)
+
+
+def gen_qpsk(samp_rate: float, freq_offset_hz: float, symbol_rate: float,
+             duration_s: float, amp: float = 0.5, seed: int = 0) -> np.ndarray:
+    """NRZ QPSK: random {±1, ±j} symbols modulating a carrier."""
+    rng = np.random.default_rng(seed)
+    n = int(samp_rate * duration_s)
+    t = np.arange(n) / samp_rate
+    sps = max(1, int(samp_rate / symbol_rate))
+    n_syms = n // sps + 1
+    syms = rng.choice(
+        np.array([1+0j, 0+1j, -1+0j, 0-1j], dtype=np.complex64),
+        size=n_syms,
+    )
+    upsampled = np.repeat(syms, sps)[:n].astype(np.complex64)
+    carrier = np.exp(2j * np.pi * freq_offset_hz * t).astype(np.complex64)
+    return (amp * upsampled * carrier).astype(np.complex64)
+
+
 def _add_noise(iq: np.ndarray, sigma: float = 1e-3, seed: int = 0) -> np.ndarray:
     rng = np.random.default_rng(seed + 100)
     noise = (rng.standard_normal(len(iq)) + 1j * rng.standard_normal(len(iq))) * sigma
@@ -143,6 +174,46 @@ def test_classify_fsk():
     mod, conf, _ = classify_modulation(iq, sr, bw_3db_hz=bw[3.0])
     # FSK distinguishing from FM is fuzzy with random data; accept either.
     assert mod in ("FSK", "FM"), f"got {mod}"
+
+
+def test_classify_bpsk():
+    sr = 1.024e6
+    iq = _add_noise(gen_bpsk(sr, freq_offset_hz=80e3, symbol_rate=5000.0,
+                             duration_s=0.05), sigma=1e-3)
+    bw = measure_bandwidth(iq, sr)
+    mod, conf, _ = classify_modulation(iq, sr, bw_3db_hz=bw[3.0])
+    assert mod == "BPSK", f"got {mod}"
+    assert conf >= 0.6
+
+
+def test_classify_qpsk():
+    sr = 1.024e6
+    iq = _add_noise(gen_qpsk(sr, freq_offset_hz=80e3, symbol_rate=5000.0,
+                             duration_s=0.05), sigma=1e-3)
+    bw = measure_bandwidth(iq, sr)
+    mod, conf, _ = classify_modulation(iq, sr, bw_3db_hz=bw[3.0])
+    assert mod == "QPSK", f"got {mod}"
+    assert conf >= 0.6
+
+
+def test_psk_detector_does_not_misfire_on_cw():
+    """A pure tone should NOT be flagged as PSK — its order-1 spectrum
+    is already concentrated, so the M-th power test must reject it."""
+    sr = 2.4e6
+    iq = _add_noise(gen_cw(sr, freq_offset_hz=10e3, duration_s=0.02))
+    bw = measure_bandwidth(iq, sr)
+    mod, _, _ = classify_modulation(iq, sr, bw_3db_hz=bw[3.0])
+    assert mod == "CW", f"PSK detector misfired on CW; got {mod}"
+
+
+def test_psk_detector_does_not_misfire_on_fsk():
+    """FSK should still classify as FSK (or FM), not BPSK/QPSK."""
+    sr = 1.024e6
+    iq = _add_noise(gen_fsk(sr, freq_offset_hz=0, deviation_hz=20e3,
+                            symbol_rate=2400.0, duration_s=0.05), sigma=1e-3)
+    bw = measure_bandwidth(iq, sr)
+    mod, _, _ = classify_modulation(iq, sr, bw_3db_hz=bw[3.0])
+    assert mod in ("FSK", "FM"), f"PSK misfire on FSK; got {mod}"
 
 
 # ---------- symbol rate ----------

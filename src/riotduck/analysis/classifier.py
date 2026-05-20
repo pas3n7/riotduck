@@ -190,6 +190,46 @@ def estimate_freq_offset(iq: np.ndarray, samp_rate: float, n_fft: int = 8192) ->
 
 # ----- modulation classification -----
 
+def _spectral_peak_ratio(x: np.ndarray) -> float:
+    """Peak/mean ratio of |FFT(x)|. Higher means more spectrally concentrated.
+
+    For a clean tone this approaches N (length of x). For broadband
+    noise it sits around a small constant (~3-10).
+    """
+    if x.size < 64:
+        return 0.0
+    spec = np.abs(np.fft.fft(x.astype(np.complex64)))
+    peak = float(spec.max())
+    mean = float(spec.mean())
+    return peak / (mean + 1e-12)
+
+
+def _psk_modulation_order(iq: np.ndarray) -> tuple[int, float]:
+    """Cyclic cumulant test for BPSK / QPSK. Returns (order, ratio).
+
+    A clean BPSK signal `a(t) * exp(j 2π f t)` with a(t) ∈ {-1, +1}
+    has `s(t)^2 = exp(j 4π f t)` — the modulation cancels and what
+    remains is a pure tone at 2f. Same trick at order 4 for QPSK
+    (symbols on {±1, ±j}).
+
+    Returns (M, ratio) where M is the smallest power that "unmodulates"
+    the signal, or (0, ratio_at_order_1) if neither does. The order-1
+    ratio is also required to be low — otherwise we'd flag CW (which
+    is already concentrated before any power op) as PSK.
+    """
+    base = _spectral_peak_ratio(iq)
+    for M in (2, 4):
+        ratio = _spectral_peak_ratio(iq ** M)
+        # Tuned against synthesized BPSK/QPSK at amp=0.5, σ=1e-3:
+        #   - Clean PSK after ^M sits at ratio > 100, often >1000.
+        #   - FSK^2 / FM^2 stays under ~50.
+        #   - CW's base is already huge; requiring ratio > 4*base
+        #     rejects it.
+        if ratio > 50.0 and ratio > 4.0 * base:
+            return M, ratio
+    return 0, base
+
+
 def classify_modulation(
     iq: np.ndarray,
     samp_rate: float,
@@ -200,9 +240,10 @@ def classify_modulation(
     Decision tree:
       - very narrow + low envelope variance + low freq variance  → CW
       - high envelope coefficient-of-variation                   → OOK / ASK
+      - low envelope CV + iq^2 collapses to a tone               → BPSK
+      - low envelope CV + iq^4 collapses to a tone               → QPSK
       - low envelope CV + multimodal instantaneous frequency     → FSK
       - low envelope CV + continuous freq spread                 → FM
-      - low envelope CV + discrete phase jumps                   → PSK
       - otherwise                                                → unknown
     """
     notes: list[str] = []
@@ -227,6 +268,19 @@ def classify_modulation(
     notes.append(f"if_std={if_std:.1f} Hz")
     notes.append(f"if_p99-p01={if_range:.1f} Hz")
 
+    # PSK probe runs before CW because NRZ BPSK has a constant
+    # envelope AND a narrow PSD peak (residual carrier from finite-
+    # length random data) — the M-th power test is the only thing
+    # that can tell them apart.
+    if env_cv < 0.25:
+        psk_order, psk_ratio = _psk_modulation_order(iq.astype(np.complex64))
+        if psk_order == 2:
+            notes.append(f"phase^2 peak ratio={psk_ratio:.1f}")
+            return "BPSK", 0.8, notes
+        if psk_order == 4:
+            notes.append(f"phase^4 peak ratio={psk_ratio:.1f}")
+            return "QPSK", 0.75, notes
+
     # Narrow CW: low envelope CV AND narrow occupied bandwidth. We
     # deliberately don't require a tight if_range here — phase noise
     # from finite SNR makes instantaneous frequency twitchy even for
@@ -246,7 +300,7 @@ def classify_modulation(
         notes.append(f"env_hist_top_bins={list(peaks[:3].tolist())}")
         return "OOK", 0.75, notes + ["high envelope variance"]
 
-    # Constant envelope (FM / FSK / PSK).
+    # Constant envelope (FM / FSK). PSK was already ruled out above.
     if env_cv < 0.25:
         # FSK: instantaneous frequency clusters at a few discrete values.
         # Test: bimodality of the IF histogram.
@@ -376,7 +430,7 @@ def analyze(iq: np.ndarray, samp_rate: float) -> AnalysisResult:
     result.notes.extend(mnotes)
 
     # Symbol rate (only meaningful for modulated signals)
-    if mod in ("OOK", "FSK", "PSK"):
+    if mod in ("OOK", "FSK", "BPSK", "QPSK"):
         sr = estimate_symbol_rate(segment, samp_rate)
         if sr is not None:
             result.symbol_rate_hz = sr

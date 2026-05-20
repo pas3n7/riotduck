@@ -1,9 +1,9 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.3 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.4 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
-`library add/remove`; v0.1.3 added persistent baselines (save/load
-.npz with a max-age policy, so restarts skip warmup). Validated on
+`library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
+BPSK/QPSK detection in the unknown-signal classifier. Validated on
 real RTL-SDR hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
@@ -33,7 +33,8 @@ What works today:
     known protocols.
   - **Unknown-signal analyzer agent** for rtl_433 misses — burst
     segmentation, bandwidth at -3/-6/-20 dB, modulation
-    classification (CW/OOK/FSK/FM), symbol-rate via edge-spacing.
+    classification (CW/OOK/FSK/FM/BPSK/QPSK), symbol-rate via
+    edge-spacing.
   - **User fingerprint library**: YAML file of operator-curated
     entries matched against the analyzer's output. Hits publish a
     second `Identification(source="library")`; misses include a
@@ -54,7 +55,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **141 unit tests**, all passing, no hardware required.
+- **145 unit tests**, all passing, no hardware required.
 
 What's deferred:
 
@@ -66,8 +67,6 @@ What's deferred:
   device reassignment (Phase 4). Today, one ScannerAgent per device
   sweeps every range and captures inline; dedup is per-agent and
   library lookup is per-agent.
-- PSK distinguishing in the modulation classifier (today lumped
-  into "FSK"/"unknown").
 - SQLite event store (JSONL sink covers durable logging).
 - Web dashboard (Phase 5).
 
@@ -228,8 +227,8 @@ Components:
   tune of the suspect frequency; on miss, falls back to URH-style
   modulation/symbol recovery.
 - **Unknown Signal Analyzer** — performs modulation classification
-  (AM/FM/OOK/FSK/PSK), symbol-rate estimation, persistent recording,
-  and writes an "analysis report" event.
+  (CW/OOK/FSK/FM/BPSK/QPSK), symbol-rate estimation, persistent
+  recording, and writes an "analysis report" event.
 - **Notification Sinks** — stdout, file, JSON-lines, webhook, syslog,
   MQTT (later). Multiple sinks active in parallel.
 - **Storage** — SQLite for events/baselines/recordings index;
@@ -524,6 +523,13 @@ AnalysisAgent picks up the capture and runs a heuristic pipeline in
   from tune center, useful for FSK and for confirming the emitter
   isn't a spur sitting near the tune.
 - **Modulation classification** — heuristic:
+  - Low envelope CV + iq² collapses to a tone → **BPSK** (M-th
+    power cyclic-cumulant test; iq² of `a(t)·exp(j2πft)` with
+    a(t)∈{±1} reduces to a tone at 2f). The check runs before CW
+    because NRZ BPSK has a narrow residual carrier line that
+    otherwise wins the CW gate.
+  - Low envelope CV + iq⁴ collapses to a tone → **QPSK** (symbols
+    on {±1, ±j}).
   - Narrow occupied bandwidth + low envelope coefficient-of-
     variation → **CW** (carrier-only).
   - High envelope CV (≥ 0.6) → **OOK / ASK** (bimodal envelope).
@@ -531,8 +537,6 @@ AnalysisAgent picks up the capture and runs a heuristic pipeline in
     → **FSK**.
   - Low envelope CV + smooth IF spread → **FM**.
   - Otherwise → **unknown**.
-  Higher-order-cumulant PSK distinguishing is on the roadmap but
-  not in v0.1.
 - **Symbol rate estimation** — envelope edge-spacing 25th percentile.
   Smooth the envelope, threshold at midpoint, detect rising/falling
   edges, take the 25th percentile of inter-edge intervals as the
@@ -836,9 +840,6 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
 - Cross-agent dedup + cross-agent library lookup (today both are
   per-agent; multi-SDR scanning overlapping ranges can publish
   duplicates).
-- PSK distinguishing in the classifier (currently coarsely lumped
-  under "FSK" or "unknown").
-- Persistent baselines across restarts.
 - `riotduck library import/export` subcommands. (`add`/`remove`
   shipped in v0.1.2.)
 
@@ -884,7 +885,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3
+### Landed in v0.1.2 / v0.1.3 / v0.1.4
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -904,17 +905,24 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   (different bin grid or window size) are silently dropped and the
   engine warms up fresh. `StorageConfig.baseline_persist` gates the
   whole feature.
+- **BPSK / QPSK distinguishing in the classifier.** M-th power
+  cyclic-cumulant test: a BPSK signal squared reduces to a clean
+  tone at 2× the carrier; same trick at order 4 for QPSK. The probe
+  runs before the CW gate because random NRZ BPSK has a narrow
+  residual carrier that would otherwise win. CW is rejected by
+  requiring the order-M peak to be ≥ 4× more concentrated than the
+  order-1 baseline.
 
 ### What I'd tackle next, in rough order
 
-1. **PSK distinguishing in the classifier.** Add a phase-jump
-   detector for BPSK/QPSK so we don't lump them under "FSK" or
-   "unknown".
-2. **HackRF on real hardware.** Validate streaming, implement the
+1. **HackRF on real hardware.** Validate streaming, implement the
    `hackrf_sweep` subprocess parser for wide ranges.
-3. **URH demod once the URH-NG CLI surface is confirmed.**
-4. **Orchestrator + CaptureAgent split for multi-SDR.** Includes
+2. **URH demod once the URH-NG CLI surface is confirmed.**
+3. **Orchestrator + CaptureAgent split for multi-SDR.** Includes
    cross-agent dedup + cross-agent library lookup.
+4. **Web GUI for live monitoring.** FastAPI + websockets serving a
+   single-page dashboard: current sweep heatmap, recent detections,
+   library hits, capture browser. Spec'd under Phase 5; details TBD.
 
 ## 17. Open Questions
 
