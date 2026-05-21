@@ -39,6 +39,7 @@ from riotduck.events import Detection, Topics
 from riotduck.scanner import Scanner, plan_sweep
 from riotduck.sdr.manager import DeviceManager
 from riotduck.storage.baselines import baseline_path, load_baseline, save_baseline
+from riotduck.storage.sweeps import SweepRecorder
 
 
 class ScannerAgent(Agent):
@@ -74,6 +75,15 @@ class ScannerAgent(Agent):
         )
         self._scanner: Scanner | None = None
         self._last_baseline_save_mono: float = 0.0
+        self._recorders: dict[str, SweepRecorder] = {}
+        if self.storage_cfg.record_sweeps:
+            for r in ranges:
+                self._recorders[r.name] = SweepRecorder(
+                    base_dir=Path(self.storage_cfg.sweeps_dir),
+                    range_name=r.name,
+                    device_serial=device_serial,
+                    chunk_frames=self.storage_cfg.sweep_chunk_frames,
+                )
 
     def _baseline_path_for(self, range_name: str) -> Path:
         return baseline_path(
@@ -146,6 +156,10 @@ class ScannerAgent(Agent):
 
                     await self.bus.publish(Topics.SWEEP_FRAME, frame)
 
+                    rec = self._recorders.get(plan.range_cfg.name)
+                    if rec is not None:
+                        await asyncio.to_thread(rec.record, frame)
+
                     engine = self._engines[plan.range_cfg.name]
                     detections = engine.ingest(frame)
                     await self._dispatch_detections(session, detections)
@@ -173,6 +187,12 @@ class ScannerAgent(Agent):
                 await asyncio.to_thread(self._save_baselines)
             except Exception as e:
                 logger.exception("{}: final baseline save failed: {}", self.name, e)
+            for rec in self._recorders.values():
+                try:
+                    await asyncio.to_thread(rec.close)
+                except Exception as e:
+                    logger.exception("{}: failed to close sweep recorder: {}",
+                                     self.name, e)
             self.manager.release(self.device_serial, session)
 
     async def _dispatch_detections(self, session, detections: list[Detection]) -> None:

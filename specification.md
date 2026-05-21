@@ -1,13 +1,15 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.8 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.9 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
-`library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
-BPSK/QPSK detection; v0.1.5 added `baseline list/show/clear`; v0.1.6
-added the SQLite event store sink plus `events list/show`; v0.1.7
-added `library import/export`; v0.1.8 wired URH as a real second-
-stage demodulator (file mode, via URH's bundled Python). Validated
-on real RTL-SDR hardware end-to-end.
+`library add/remove`; v0.1.3 added persistent baselines; v0.1.4
+added BPSK/QPSK detection; v0.1.5 added `baseline list/show/clear`;
+v0.1.6 added the SQLite event store sink plus `events list/show`;
+v0.1.7 added `library import/export`; v0.1.8 wired URH as a real
+second-stage demodulator (file mode); v0.1.9 added a sweep-frame
+recorder + `riotduck replay` so detection parameters can be tuned
+offline against a real-spectrum corpus. Validated on real RTL-SDR
+hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -58,21 +60,24 @@ What works today:
   detects alternative installs (PATH shadows + Homebrew copies that
   haven't been symlinked into PATH).
 - CLI: `scan`, `devices`, `ranges`, `doctor`, `capture`, `analyze`,
-  `library list/show/add/remove/import/export`,
+  `replay`, `library list/show/add/remove/import/export`,
   `baseline list/show/clear`, `events list/show`.
+  `analyze` falls through to URH when rtl_433 misses.
   `library add --from-capture <cf32>` reads the sidecar, runs the
   analyzer, and pre-fills match fields. `library import` merges
   another YAML with merge/replace/strict modes and an optional
   `--prefix` to namespace incoming ids. `baseline list` flags
   stale vs. fresh snapshots against `storage.baseline_max_age_s`.
   `events list` queries the SQLite store with `--type`, `--range`,
-  `--min-snr`, `--since` filters.
+  `--min-snr`, `--since` filters. `replay <session>` re-feeds a
+  recorded sweep session through detection with optional `--k-up /
+  --n-up / --warmup-min / --window-size` overrides.
 - **Persistent baselines**: ScannerAgent writes a `.npz` per
   (range, device) every `baseline_save_interval_s` (default 5 min)
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **194 unit tests**, all passing, no hardware required (the URH
+- **213 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -898,7 +903,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7 / v0.1.8
+### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7 / v0.1.8 / v0.1.9
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -960,6 +965,15 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   rtl_433 already handles. `riotduck doctor` now actually executes
   `urh_cli --help` (5s timeout) to catch stale-shebang installs
   that pass a PATH-presence check but fail every real call.
+- **Sweep recorder + `riotduck replay`.** When
+  `storage.record_sweeps` is on, ScannerAgent persists every
+  SweepFrame to chunked `.npz` files under
+  `sweeps_dir/<range>__<device>__<timestamp>/`. The manifest stores
+  freqs / bin_hz / device once; per-frame chunks hold only ts +
+  power_dbfs. `riotduck replay <session>` re-feeds the corpus
+  through a fresh BaselineEngine with optional `--k-up / --n-up /
+  --warmup-min / --window-size / --weak-signal-db` overrides — so
+  detection tuning happens offline without burning live SDR time.
 
 ### What I'd tackle next, in rough order
 

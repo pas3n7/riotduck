@@ -161,6 +161,7 @@ class StorageConfig(BaseModel):
     db_path: str = "riotduck.db"
     captures_dir: str = "captures"
     baselines_dir: str = "baselines"
+    sweeps_dir: str = "sweeps"
     retain_iq_days: int = 14
     retain_events_days: int = 90
     # Persistent baselines: write a .npz per (range, device) so a
@@ -168,6 +169,11 @@ class StorageConfig(BaseModel):
     baseline_persist: bool = True
     baseline_max_age_s: float = 24 * 3600.0
     baseline_save_interval_s: float = 300.0
+    # Sweep frame recording: durable per-session log of every FFT
+    # frame so detection params can be tuned offline against a real
+    # corpus via `riotduck replay`. Off by default — high write volume.
+    record_sweeps: bool = False
+    sweep_chunk_frames: int = 1000
 
 
 class Config(BaseModel):

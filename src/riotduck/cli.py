@@ -485,6 +485,139 @@ def analyze(ctx: click.Context, iq_path: str, samp_rate: float | None,
         console.print(f"[dim]+ {len(h.messages) - 16} more messages[/dim]")
 
 
+@main.command()
+@click.argument("session_dir", type=click.Path(exists=True))
+@click.option("--k-up", type=float, default=None,
+              help="Override DetectionConfig.k_up (std-devs above bin median).")
+@click.option("--n-up", type=int, default=None,
+              help="Override DetectionConfig.n_up (consecutive sweeps).")
+@click.option("--n-down", type=int, default=None)
+@click.option("--warmup-min", type=int, default=None)
+@click.option("--window-size", type=int, default=None)
+@click.option("--weak-signal-db", type=float, default=None)
+@click.option("--cluster-suppression/--no-cluster-suppression", default=None)
+@click.option("--limit", type=int, default=200, show_default=True,
+              help="Max detections to print.")
+@click.option("--json", "json_out", is_flag=True,
+              help="Print one JSON object per detection on stdout.")
+@click.pass_context
+def replay(  # noqa: PLR0913 — CLI surface mirrors detection knobs
+    ctx: click.Context, session_dir: str, k_up: float | None,
+    n_up: int | None, n_down: int | None, warmup_min: int | None,
+    window_size: int | None, weak_signal_db: float | None,
+    cluster_suppression: bool | None, limit: int, json_out: bool,
+) -> None:
+    """Re-feed a recorded sweep session through detection.
+
+    Tune detection params against a real-spectrum corpus without
+    re-scanning. Recordings come from a normal `riotduck scan` with
+    `storage.record_sweeps: true`.
+
+    \b
+    Example: tighter k_up than the live run used:
+        riotduck replay sweeps/ism_433__rtl-001__2026-05-21T17-30-00 --k-up 10
+    """
+    import json as _json
+    from riotduck.baseline import BaselineEngine
+    from riotduck.config import DetectionConfig, RangeConfig
+    from riotduck.storage.sweeps import iter_frames, load_session
+
+    sess = load_session(session_dir)
+    if sess is None:
+        console.print(f"[red]not a sweep session:[/red] no manifest at {session_dir}")
+        sys.exit(1)
+
+    # Start from the user's current detection config (if available)
+    # so untouched knobs match the live run's behavior.
+    cfg_path = ctx.obj.get("config_path") if ctx.obj else None
+    try:
+        loaded = _resolve_config(cfg_path) if cfg_path else None
+    except Exception:
+        loaded = None
+    det_cfg = (loaded.detection if loaded else DetectionConfig()).model_copy()
+    if k_up is not None:
+        det_cfg.k_up = k_up
+    if n_up is not None:
+        det_cfg.n_up = n_up
+    if n_down is not None:
+        det_cfg.n_down = n_down
+    if warmup_min is not None:
+        det_cfg.warmup_min = warmup_min
+    if window_size is not None:
+        det_cfg.window_size = window_size
+    if weak_signal_db is not None:
+        det_cfg.weak_signal_db = weak_signal_db
+    if cluster_suppression is not None:
+        det_cfg.cluster_suppression = cluster_suppression
+
+    rng_cfg = RangeConfig(
+        name=sess.range_name,
+        f_start=float(sess.freqs_hz[0]),
+        f_end=float(sess.freqs_hz[-1]),
+        bin_hz=sess.bin_hz,
+    )
+    engine = BaselineEngine(range_cfg=rng_cfg, detect_cfg=det_cfg)
+
+    if not json_out:
+        console.print(
+            f"[cyan]replay[/cyan] {sess.path} · {sess.n_frames} frames · "
+            f"range={sess.range_name} · device={sess.device_serial}"
+        )
+        console.print(
+            f"[dim]detection:[/dim] k_up={det_cfg.k_up} n_up={det_cfg.n_up} "
+            f"n_down={det_cfg.n_down} warmup_min={det_cfg.warmup_min} "
+            f"window_size={det_cfg.window_size} weak_signal_db={det_cfg.weak_signal_db}"
+        )
+
+    detections: list = []
+    frames_seen = 0
+    for frame in iter_frames(sess):
+        frames_seen += 1
+        for d in engine.ingest(frame):
+            detections.append(d)
+            if len(detections) >= limit:
+                break
+        if len(detections) >= limit:
+            break
+
+    if json_out:
+        for d in detections:
+            print(_json.dumps({
+                "id": d.id, "type": d.type, "ts": d.ts,
+                "range_name": d.range_name,
+                "center_hz": d.center_hz, "bw_hz": d.bw_hz,
+                "power_dbfs": d.power_dbfs, "snr_db": d.snr_db,
+            }))
+        return
+
+    if not detections:
+        console.print(
+            f"[yellow]no detections[/yellow] in {frames_seen} frames"
+        )
+        return
+
+    t = Table(title=f"replay detections ({len(detections)})")
+    t.add_column("type")
+    t.add_column("when")
+    t.add_column("center (MHz)")
+    t.add_column("bw (kHz)")
+    t.add_column("snr (dB)")
+    t.add_column("id")
+    import datetime as _dt
+    for d in detections:
+        t.add_row(
+            "^" if d.type == "appearance" else "v",
+            _dt.datetime.fromtimestamp(d.ts).strftime("%H:%M:%S"),
+            f"{d.center_hz/1e6:.4f}",
+            f"{d.bw_hz/1e3:.1f}",
+            f"{d.snr_db:.1f}",
+            d.id[:8],
+        )
+    console.print(t)
+    if len(detections) == limit:
+        console.print(f"[dim](limit {limit} reached; pass --limit higher to see more)[/dim]")
+
+
 @main.group()
 def baseline() -> None:
     """Inspect and manage persisted baselines (the .npz snapshots

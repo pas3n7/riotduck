@@ -52,8 +52,14 @@ storage:
   db_path: riotduck.db
   captures_dir: captures
   baselines_dir: baselines
+  sweeps_dir: sweeps
   # Persistent baselines: skip warmup on restart when a recent
   # snapshot exists. Snapshots older than max_age_s are ignored.
   baseline_persist: true
   baseline_max_age_s: 86400         # 24 hours
   baseline_save_interval_s: 300     # 5 minutes
+  # Sweep recording: durable per-session log of every FFT frame so
+  # `riotduck replay` can re-run detection offline with different
+  # params. Off by default — high write volume.
+  record_sweeps: false
+  sweep_chunk_frames: 1000
