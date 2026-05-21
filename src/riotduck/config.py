@@ -140,6 +140,15 @@ class LibraryConfig(BaseModel):
     enabled: bool = True
     path: str = "library.yaml"
     suggest_new: bool = True       # emit a YAML snippet on miss
+    # Auto-curation: when the analyzer sees the same (center bucket,
+    # modulation, sps bucket) repeatedly without a library hit, write a
+    # paste-ready candidate entry to `candidate_path`. The operator
+    # reviews + `library import`s.
+    auto_curate: bool = True
+    candidate_path: str = "library_candidates.yaml"
+    candidate_min_observations: int = 3
+    candidate_center_bucket_hz: float = 50_000.0
+    candidate_sps_bucket_pct: float = 0.10   # symbol rate bucket = ±10%
 
 
 class NotifyFilter(BaseModel):

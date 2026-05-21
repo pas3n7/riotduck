@@ -34,7 +34,7 @@ from riotduck.config import (
     RangeConfig,
     StorageConfig,
 )
-from riotduck.dedup import EventTracker
+from riotduck.dedup import EventTracker  # noqa: F401 — public re-export hint
 from riotduck.events import Detection, Topics
 from riotduck.scanner import Scanner, plan_sweep
 from riotduck.sdr.manager import DeviceManager
@@ -54,6 +54,7 @@ class ScannerAgent(Agent):
         captures_dir: str = "captures",
         capture_enabled: bool = True,
         storage_cfg: StorageConfig | None = None,
+        event_tracker: EventTracker | None = None,
     ) -> None:
         super().__init__(bus)
         self.name = f"scanner[{device_serial}]"
@@ -69,7 +70,10 @@ class ScannerAgent(Agent):
             r.name: BaselineEngine(range_cfg=r, detect_cfg=detect_cfg) for r in ranges
         }
         self._range_by_name = {r.name: r for r in ranges}
-        self._tracker = EventTracker(
+        # Shared tracker (from the runner) when multiple ScannerAgents
+        # are scanning overlapping ranges. Falls back to a local one for
+        # standalone tests.
+        self._tracker = event_tracker or EventTracker(
             re_observation_s=self.orch_cfg.re_observation_s,
             min_freq_tolerance_hz=detect_cfg.min_freq_tolerance_hz,
         )

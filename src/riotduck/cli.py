@@ -500,12 +500,21 @@ def analyze(ctx: click.Context, iq_path: str, samp_rate: float | None,
               help="Max detections to print.")
 @click.option("--json", "json_out", is_flag=True,
               help="Print one JSON object per detection on stdout.")
+@click.option("--plot", "plot_path", type=click.Path(), default=None,
+              help="Render a time×frequency heatmap of the session "
+                   "to this PNG path; detection markers overlaid.")
+@click.option("--plot-power-min", type=float, default=None,
+              help="Lower color-scale bound in dBFS (default: 5th pctile).")
+@click.option("--plot-power-max", type=float, default=None,
+              help="Upper color-scale bound in dBFS (default: 99th pctile).")
 @click.pass_context
 def replay(  # noqa: PLR0913 — CLI surface mirrors detection knobs
     ctx: click.Context, session_dir: str, k_up: float | None,
     n_up: int | None, n_down: int | None, warmup_min: int | None,
     window_size: int | None, weak_signal_db: float | None,
     cluster_suppression: bool | None, limit: int, json_out: bool,
+    plot_path: str | None, plot_power_min: float | None,
+    plot_power_max: float | None,
 ) -> None:
     """Re-feed a recorded sweep session through detection.
 
@@ -569,15 +578,25 @@ def replay(  # noqa: PLR0913 — CLI surface mirrors detection knobs
             f"window_size={det_cfg.window_size} weak_signal_db={det_cfg.weak_signal_db}"
         )
 
+    import numpy as np
     detections: list = []
     frames_seen = 0
+    # When --plot is requested we need the full power-vs-time matrix.
+    # Otherwise we stream to keep memory flat for long sessions.
+    plot_power: list[np.ndarray] = []
+    plot_ts: list[float] = []
+    plot_requested = plot_path is not None
+
     for frame in iter_frames(sess):
         frames_seen += 1
+        if plot_requested:
+            plot_power.append(np.asarray(frame.power_dbfs, dtype=np.float32))
+            plot_ts.append(frame.ts)
         for d in engine.ingest(frame):
             detections.append(d)
-            if len(detections) >= limit:
+            if not plot_requested and len(detections) >= limit:
                 break
-        if len(detections) >= limit:
+        if not plot_requested and len(detections) >= limit:
             break
 
     if json_out:
@@ -614,8 +633,93 @@ def replay(  # noqa: PLR0913 — CLI surface mirrors detection knobs
             d.id[:8],
         )
     console.print(t)
-    if len(detections) == limit:
+    if len(detections) == limit and not plot_requested:
         console.print(f"[dim](limit {limit} reached; pass --limit higher to see more)[/dim]")
+
+    if plot_requested:
+        try:
+            _render_replay_plot(
+                plot_path,
+                ts=np.asarray(plot_ts, dtype=np.float64),
+                power=np.stack(plot_power) if plot_power else np.empty((0, 0)),
+                freqs_hz=sess.freqs_hz,
+                detections=detections,
+                power_min=plot_power_min,
+                power_max=plot_power_max,
+                title=f"{sess.range_name} · {sess.device_serial}",
+            )
+            console.print(f"[green]heatmap written:[/green] {plot_path}")
+        except ImportError as e:
+            console.print(
+                f"[red]matplotlib not installed:[/red] {e}. "
+                "Install with `pip install -e .[plot]` or `pip install matplotlib`."
+            )
+            sys.exit(2)
+
+
+def _render_replay_plot(
+    out_path: str,
+    *,
+    ts: "np.ndarray",        # type: ignore[name-defined]
+    power: "np.ndarray",     # type: ignore[name-defined]  (n_frames, n_bins)
+    freqs_hz: "np.ndarray",  # type: ignore[name-defined]
+    detections: list,
+    power_min: float | None,
+    power_max: float | None,
+    title: str,
+) -> None:
+    """Render a time × frequency PSD heatmap + detection scatter overlay."""
+    import numpy as np
+    import matplotlib
+
+    matplotlib.use("Agg")           # no display needed for file output
+    import matplotlib.pyplot as plt
+
+    if power.size == 0:
+        raise RuntimeError("no frames to plot")
+
+    vmin = power_min if power_min is not None else float(np.percentile(power, 5))
+    vmax = power_max if power_max is not None else float(np.percentile(power, 99))
+
+    # Use frame index for the time axis; absolute timestamps span a huge
+    # range that makes matplotlib's default formatter ugly. We label the
+    # ends with wall-clock times.
+    fig, ax = plt.subplots(figsize=(11, 6), dpi=120)
+    im = ax.imshow(
+        power.T,                # rows = frequency, cols = time
+        aspect="auto",
+        origin="lower",
+        interpolation="nearest",
+        extent=[0, power.shape[0], freqs_hz[0] / 1e6, freqs_hz[-1] / 1e6],
+        vmin=vmin, vmax=vmax,
+        cmap="viridis",
+    )
+    cbar = fig.colorbar(im, ax=ax, pad=0.01)
+    cbar.set_label("power (dBFS)")
+    ax.set_xlabel("frame #")
+    ax.set_ylabel("frequency (MHz)")
+
+    # Overlay detection markers — small circles at (frame_idx, center_MHz).
+    # We resolve frame index by binary-searching the timestamp array.
+    if detections:
+        det_ts = np.asarray([d.ts for d in detections])
+        # Map ts -> nearest frame index.
+        det_idx = np.searchsorted(ts, det_ts).clip(0, max(len(ts) - 1, 0))
+        det_freq_mhz = np.asarray([d.center_hz for d in detections]) / 1e6
+        det_color = ["#ff5050" if d.type == "appearance" else "#5080ff"
+                     for d in detections]
+        ax.scatter(det_idx, det_freq_mhz, c=det_color, s=30, edgecolor="white",
+                   linewidth=0.6, label="detections")
+        ax.legend(loc="upper right", framealpha=0.85)
+
+    import datetime as _dt
+    t0 = _dt.datetime.fromtimestamp(float(ts[0])).strftime("%Y-%m-%d %H:%M:%S")
+    t1 = _dt.datetime.fromtimestamp(float(ts[-1])).strftime("%H:%M:%S")
+    ax.set_title(f"{title}    {t0}  →  {t1}    ({power.shape[0]} frames)")
+
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
 
 
 @main.group()

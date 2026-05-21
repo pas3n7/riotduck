@@ -5,7 +5,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 from click.testing import CliRunner
+
+pytest_module_importorskip = pytest.importorskip
 
 from riotduck.cli import main
 from riotduck.events import SweepFrame
@@ -220,6 +223,41 @@ def test_replay_json_mode(tmp_path: Path):
     assert json_lines, r.output
     parsed = json.loads(json_lines[0])
     assert "type" in parsed and "center_hz" in parsed
+
+
+def test_replay_plot_writes_png(tmp_path: Path):
+    """--plot renders a PNG with the right rough size, no exceptions."""
+    pytest_importorskip = pytest_module_importorskip
+    pytest_importorskip("matplotlib")
+
+    session = _record_session_with_emitter(tmp_path)
+    out_path = tmp_path / "heatmap.png"
+    r = _wide_runner().invoke(main, [
+        "replay", str(session), "--plot", str(out_path),
+        "--warmup-min", "20", "--n-up", "2", "--k-up", "6",
+        "--window-size", "32",
+    ])
+    assert r.exit_code == 0, r.output
+    assert out_path.exists()
+    # PNG magic header.
+    assert out_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert "heatmap written" in r.output
+
+
+def test_replay_plot_without_matplotlib_errors_cleanly(tmp_path: Path, monkeypatch):
+    """If matplotlib isn't available, we get a clean error message, not a stack trace."""
+    session = _record_session_with_emitter(tmp_path)
+    out_path = tmp_path / "heatmap.png"
+    # Make `import matplotlib` blow up.
+    import sys as _sys
+    monkeypatch.setitem(_sys.modules, "matplotlib", None)
+    r = _wide_runner().invoke(main, [
+        "replay", str(session), "--plot", str(out_path),
+        "--warmup-min", "20", "--n-up", "2", "--k-up", "6",
+        "--window-size", "32",
+    ])
+    assert r.exit_code == 2
+    assert "matplotlib not installed" in r.output
 
 
 def test_replay_k_up_override_changes_detection_count(tmp_path: Path):

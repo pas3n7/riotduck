@@ -21,9 +21,10 @@ from loguru import logger
 from riotduck.agents.analysis_agent import AnalysisAgent
 from riotduck.agents.fingerprint_agent import FingerprintAgent
 from riotduck.agents.scanner_agent import ScannerAgent
-from riotduck.library import Library
+from riotduck.library import CandidateTracker, Library
 from riotduck.bus import EventBus
 from riotduck.config import Config, RangeConfig, RangeRef
+from riotduck.dedup import EventTracker
 from riotduck.notify import build_sinks
 from riotduck.sdr.manager import DeviceManager
 
@@ -64,6 +65,12 @@ async def run_scan(config: Config) -> None:
         config.identification.rtl_433.enabled or config.identification.urh.enabled
     )
 
+    # One EventTracker shared across all ScannerAgents so two SDRs
+    # sweeping the same range fold matching detections into one event.
+    shared_tracker = EventTracker(
+        re_observation_s=config.orchestrator.re_observation_s,
+        min_freq_tolerance_hz=config.detection.min_freq_tolerance_hz,
+    )
     scanner_agents: list[ScannerAgent] = [
         ScannerAgent(
             bus=bus,
@@ -75,6 +82,7 @@ async def run_scan(config: Config) -> None:
             captures_dir=config.storage.captures_dir,
             capture_enabled=capture_enabled,
             storage_cfg=config.storage,
+            event_tracker=shared_tracker,
         )
         for rec in scan_devices
     ]
@@ -88,10 +96,24 @@ async def run_scan(config: Config) -> None:
             library = Library.load(config.library.path)
             logger.info("loaded fingerprint library: {} entry(ies) from {}",
                         len(library), config.library.path)
+        candidate_tracker: CandidateTracker | None = None
+        if config.library.auto_curate:
+            candidate_tracker = CandidateTracker(
+                candidate_path=config.library.candidate_path,
+                min_observations=config.library.candidate_min_observations,
+                center_bucket_hz=config.library.candidate_center_bucket_hz,
+                sps_bucket_pct=config.library.candidate_sps_bucket_pct,
+            )
+            logger.info(
+                "library auto-curation: ≥{} observations → {}",
+                config.library.candidate_min_observations,
+                config.library.candidate_path,
+            )
         analysis_agent = AnalysisAgent(
             bus=bus,
             library=library,
             suggest_new=config.library.suggest_new,
+            candidate_tracker=candidate_tracker,
         )
 
     sinks = build_sinks(config.notify)

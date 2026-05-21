@@ -1,15 +1,16 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.9 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.10 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4
 added BPSK/QPSK detection; v0.1.5 added `baseline list/show/clear`;
 v0.1.6 added the SQLite event store sink plus `events list/show`;
 v0.1.7 added `library import/export`; v0.1.8 wired URH as a real
-second-stage demodulator (file mode); v0.1.9 added a sweep-frame
-recorder + `riotduck replay` so detection parameters can be tuned
-offline against a real-spectrum corpus. Validated on real RTL-SDR
-hardware end-to-end.
+second-stage demodulator (file mode); v0.1.9 added the sweep-frame
+recorder + `riotduck replay`; v0.1.10 adds (a) a `--plot` PSD
+heatmap on replay, (b) auto-curated library candidates, and (c)
+cross-agent dedup so multi-SDR coverage of overlapping ranges
+folds into one event. Validated on real RTL-SDR hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -77,7 +78,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **213 unit tests**, all passing, no hardware required (the URH
+- **230 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -903,7 +904,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7 / v0.1.8 / v0.1.9
+### Landed in v0.1.2 → v0.1.10
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -974,6 +975,29 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   through a fresh BaselineEngine with optional `--k-up / --n-up /
   --warmup-min / --window-size / --weak-signal-db` overrides — so
   detection tuning happens offline without burning live SDR time.
+- **`replay --plot HEATMAP.png`.** Lazy-imports matplotlib and
+  renders a time×frequency power heatmap of the session with
+  detection markers overlaid (appearance = red, disappearance =
+  blue). `--plot-power-min/--plot-power-max` override the color
+  scale; default is 5th/99th percentile. Matplotlib lives in the
+  `plot` optional dependency.
+- **Auto-curated library candidates.** When the analyzer sees the
+  same (center bucket, modulation, sps bucket) repeatedly without
+  a library hit, the `CandidateTracker` writes a paste-ready entry
+  to `library.candidate_path` after `candidate_min_observations`
+  matches. Clustering is nearest-neighbor within
+  `candidate_center_bucket_hz` (default 50 kHz) and
+  `±candidate_sps_bucket_pct` (default 10 %), so boundary-straddle
+  signals share a bucket. Already-promoted ids on disk are
+  remembered across restarts, so the candidates file never
+  duplicates. The operator runs `library import library_candidates.yaml`
+  to promote.
+- **Cross-agent dedup.** The runner now constructs a single
+  `EventTracker` and threads it through every ScannerAgent in the
+  process. Two SDRs sweeping overlapping ranges fold matching
+  detections into one event with one id; disappearance and
+  re-appearance on different devices preserve the original event
+  id for operator continuity.
 
 ### What I'd tackle next, in rough order
 

@@ -21,10 +21,11 @@ Frequency matching tolerance is the larger of:
 This keeps two close-but-distinct narrow emitters separate while still
 recognizing a drifting wideband emitter as one event.
 
-The tracker is per-ScannerAgent in v1. If multiple SDRs sweep the same
-range, each agent tracks independently and may publish duplicate
-events — by design, since dedup across hosts/agents requires the
-phase-4 orchestrator's shared event store.
+The runner constructs a single EventTracker and passes it to every
+ScannerAgent in the process, so two SDRs sweeping overlapping ranges
+share the dedup window and never publish duplicate events for the
+same physical signal. (Single-agent tests still construct their own
+tracker; sharing is the runner's responsibility, not the agent's.)
 """
 
 from __future__ import annotations

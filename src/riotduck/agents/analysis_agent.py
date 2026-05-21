@@ -24,7 +24,7 @@ from riotduck.agents.base import Agent
 from riotduck.analysis.classifier import analyze
 from riotduck.bus import EventBus
 from riotduck.events import AnalysisReport, Identification, Topics
-from riotduck.library import Library, suggest_yaml
+from riotduck.library import CandidateTracker, Library, suggest_yaml
 from riotduck.storage.files import read_iq_cf32
 
 
@@ -36,11 +36,13 @@ class AnalysisAgent(Agent):
         bus: EventBus,
         library: Library | None = None,
         suggest_new: bool = True,
+        candidate_tracker: CandidateTracker | None = None,
     ) -> None:
         super().__init__(bus)
         self._seen: set[str] = set()
         self._library = library or Library.empty()
         self._suggest_new = suggest_new
+        self._candidate_tracker = candidate_tracker
 
     async def run(self) -> None:
         async with self.bus.subscribe(Topics.IDENTIFICATION) as sub:
@@ -105,6 +107,25 @@ class AnalysisAgent(Agent):
             notes_extra.append(
                 "no library match — candidate entry:\n" + yaml_snippet
             )
+            if self._candidate_tracker is not None:
+                promoted_id = self._candidate_tracker.observe(
+                    center_hz=absolute_center_hz,
+                    modulation=result.modulation,
+                    bw_3db_hz=result.bw_3db_hz,
+                    symbol_rate_hz=result.symbol_rate_hz,
+                    ts=ident.ts,
+                )
+                if promoted_id:
+                    notes_extra.append(
+                        f"auto-curated: promoted to candidate "
+                        f"{promoted_id!r} after "
+                        f"{self._candidate_tracker.min_observations} "
+                        f"observations"
+                    )
+                    logger.info(
+                        "analysis: auto-curated candidate {!r} → {}",
+                        promoted_id, self._candidate_tracker.candidate_path,
+                    )
 
         report_kwargs = result.as_report_kwargs()
         if notes_extra:
