@@ -212,18 +212,27 @@ class PyRTLBackend(SDRBackend):
                 serials = [str(i) for i in range(count)]
             except Exception:
                 serials = []
+        # RTL-SDR dongles ship with factory default serial "00000001",
+        # so two unflashed sticks collide. Disambiguate by suffixing
+        # `#<idx>` when we see the same raw serial more than once. The
+        # idx is the pyrtlsdr enumeration position — the same value
+        # `open()` will route on.
+        seen_counts: dict[str, int] = {}
+        for raw in serials:
+            seen_counts[raw] = seen_counts.get(raw, 0) + 1
         for i, raw_serial in enumerate(serials):
-            serial = raw_serial or str(i)
+            raw = raw_serial or str(i)
+            serial = raw if seen_counts.get(raw, 0) <= 1 else f"{raw}#{i}"
             out.append(
                 DeviceInfo(
                     serial=serial,
                     type="rtlsdr",
-                    label=f"rtlsdr#{i} ({serial})",
+                    label=f"rtlsdr#{i} ({raw})",
                     driver=self.name,
                     tuning_range_hz=(24e6, 1.766e9),
                     samp_rates=(225e3, 1.024e6, 1.4e6, 1.8e6, 1.92e6, 2.048e6, 2.4e6, 2.56e6),
                     gain_stages=("tuner",),
-                    extra={"index": i},
+                    extra={"index": i, "raw_serial": raw},
                 )
             )
         return out
@@ -231,20 +240,34 @@ class PyRTLBackend(SDRBackend):
     def open(self, serial: str) -> SDRSession:
         if not _HAS_PYRTL:
             raise RuntimeError("pyrtlsdr not available")
+        # Parse `<raw_serial>#<idx>` form first — `get_device_index_by_
+        # serial` only returns the FIRST match, so two dongles sharing
+        # the factory default serial would silently both open device 0.
+        raw_serial = serial
+        explicit_idx: int | None = None
+        if "#" in serial:
+            raw_serial, _, idx_str = serial.partition("#")
+            try:
+                explicit_idx = int(idx_str)
+            except ValueError:
+                explicit_idx = None
+
         dev = None
-        # pyrtlsdr 0.3.x: open by index using the serial→index lookup.
-        try:
-            idx = RtlSdr.get_device_index_by_serial(serial)  # type: ignore[attr-defined]
-            if idx is not None and idx >= 0:
-                dev = RtlSdr(device_index=idx)
-        except Exception:
-            dev = None
+        if explicit_idx is not None:
+            dev = RtlSdr(device_index=explicit_idx)
+        if dev is None:
+            try:
+                idx = RtlSdr.get_device_index_by_serial(raw_serial)  # type: ignore[attr-defined]
+                if idx is not None and idx >= 0:
+                    dev = RtlSdr(device_index=idx)
+            except Exception:
+                dev = None
         if dev is None:
             # Older pyrtlsdr versions exposed serial_number directly.
             try:
-                dev = RtlSdr(serial_number=serial)
+                dev = RtlSdr(serial_number=raw_serial)
             except TypeError:
-                dev = RtlSdr(int(serial)) if serial.isdigit() else RtlSdr()
+                dev = RtlSdr(int(raw_serial)) if raw_serial.isdigit() else RtlSdr()
         info = DeviceInfo(
             serial=serial,
             type="rtlsdr",

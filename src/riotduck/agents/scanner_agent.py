@@ -78,6 +78,7 @@ class ScannerAgent(Agent):
             min_freq_tolerance_hz=detect_cfg.min_freq_tolerance_hz,
         )
         self._scanner: Scanner | None = None
+        self._session = None             # exposed for synthetic-detection injection
         self._last_baseline_save_mono: float = 0.0
         self._recorders: dict[str, SweepRecorder] = {}
         if self.storage_cfg.record_sweeps:
@@ -130,6 +131,7 @@ class ScannerAgent(Agent):
 
     async def run(self) -> None:
         session = self.manager.acquire(self.device_serial, holder=self.name)
+        self._session = session
         try:
             scanner = Scanner(session)
             self._scanner = scanner
@@ -197,7 +199,61 @@ class ScannerAgent(Agent):
                 except Exception as e:
                     logger.exception("{}: failed to close sweep recorder: {}",
                                      self.name, e)
+            self._session = None
             self.manager.release(self.device_serial, session)
+
+    async def inject_synthetic_detection(
+        self,
+        *,
+        center_hz: float,
+        range_name: str | None = None,
+        bw_hz: float = 8_000.0,
+        snr_db: float = 30.0,
+        power_dbfs: float = -30.0,
+    ) -> bool:
+        """Manually fire one Detection through this agent's pipeline.
+
+        Used for end-to-end testing of the capture-on-detect flow
+        without a live transmitter. Returns True if the agent was in
+        a runnable state and the dispatch was attempted; False if the
+        session hadn't been acquired yet (agent not started).
+
+        The detection runs through the normal `_dispatch_detections`
+        path, which means dedup, capture, fingerprint, and analysis
+        all engage. Because the agent's `_scanner.find_capture_for_freq`
+        won't have an in-memory tune that covers `center_hz` (we
+        didn't sweep through it), the agent will fall back to the
+        retune-capture branch — exactly the path that exercises
+        "pause sweep, capture, resume."
+        """
+        import time as _t
+        if self._session is None:
+            logger.warning(
+                "{}: inject_synthetic_detection called before run() acquired a session",
+                self.name,
+            )
+            return False
+        rng_name = range_name or (self.ranges[0].name if self.ranges else "")
+        now = _t.time()
+        det = Detection.new(
+            type="appearance",
+            ts=now,
+            range_name=rng_name,
+            device_serial=self.device_serial,
+            center_hz=float(center_hz),
+            bw_hz=float(bw_hz),
+            power_dbfs=float(power_dbfs),
+            snr_db=float(snr_db),
+            bins=[0],
+            first_seen_ts=now,
+            last_seen_ts=now,
+        )
+        logger.info(
+            "{}: injecting synthetic detection at {:.4f} MHz (range={}, id={})",
+            self.name, center_hz / 1e6, rng_name, det.id[:8],
+        )
+        await self._dispatch_detections(self._session, [det])
+        return True
 
     async def _dispatch_detections(self, session, detections: list[Detection]) -> None:
         for d in detections:

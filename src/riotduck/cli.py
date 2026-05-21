@@ -57,13 +57,31 @@ def main(ctx: click.Context, log_level: str, config_path: str | None) -> None:
               help="Use N synthetic SDRs (no hardware needed).")
 @click.option("--fake-profile", type=click.Path(exists=True), default=None,
               help="YAML profile of emitters for the fake SDR.")
+@click.option("--inject-detection", "inject_detection_hz", type=float, default=None,
+              help="Fire one synthetic Detection at this frequency (Hz) after "
+                   "--inject-after seconds, on the first ScannerAgent. Exercises "
+                   "capture-on-detect end-to-end without a real transmitter.")
+@click.option("--inject-after", "inject_after_s", type=float, default=10.0,
+              show_default=True,
+              help="Delay before the synthetic Detection fires (seconds).")
+@click.option("--inject-range", "inject_range", default=None,
+              help="Range name to inject into. Default: agent's first range.")
 @click.pass_context
-def scan(ctx: click.Context, fake_n: int | None, fake_profile: str | None) -> None:
+def scan(
+    ctx: click.Context, fake_n: int | None, fake_profile: str | None,
+    inject_detection_hz: float | None, inject_after_s: float,
+    inject_range: str | None,
+) -> None:
     """Run the continuous scan + detect + notify loop."""
     _apply_fake_env(fake_n, fake_profile)
     cfg = _resolve_config(ctx.obj.get("config_path"))
     try:
-        asyncio.run(run_scan(cfg))
+        asyncio.run(run_scan(
+            cfg,
+            inject_detection_hz=inject_detection_hz,
+            inject_after_s=inject_after_s,
+            inject_range=inject_range,
+        ))
     except KeyboardInterrupt:
         pass
 
@@ -244,6 +262,23 @@ def doctor() -> None:
     t.add_row("Devices discovered",
               OK if recs else MISSING,
               f"{len(recs)} device(s)")
+    # Surface duplicate factory-default serials — common with two
+    # un-flashed RTL-SDR dongles. The backend already disambiguates
+    # them with #<idx> suffixes, but the user typically wants to flash
+    # unique serials for stable device addressing.
+    raw_serials = [
+        r.info.extra.get("raw_serial", r.info.serial)
+        for r in recs if r.info.extra
+    ]
+    dup_raws = {s for s in raw_serials if raw_serials.count(s) > 1}
+    for raw in sorted(dup_raws):
+        t.add_row(
+            "RTL-SDR duplicate serial",
+            WARN,
+            f"{sum(1 for s in raw_serials if s == raw)} dongles share "
+            f"serial {raw!r}; addressable via #<idx>. "
+            "Flash unique IDs with: rtl_eeprom -d <idx> -s <new_serial>",
+        )
 
     console.print(t)
 

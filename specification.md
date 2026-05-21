@@ -1,16 +1,19 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.10 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.11 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4
 added BPSK/QPSK detection; v0.1.5 added `baseline list/show/clear`;
 v0.1.6 added the SQLite event store sink plus `events list/show`;
 v0.1.7 added `library import/export`; v0.1.8 wired URH as a real
 second-stage demodulator (file mode); v0.1.9 added the sweep-frame
-recorder + `riotduck replay`; v0.1.10 adds (a) a `--plot` PSD
-heatmap on replay, (b) auto-curated library candidates, and (c)
-cross-agent dedup so multi-SDR coverage of overlapping ranges
-folds into one event. Validated on real RTL-SDR hardware end-to-end.
+recorder + `riotduck replay`; v0.1.10 added `--plot` heatmaps,
+auto-curated library candidates, and cross-agent dedup; v0.1.11
+unblocks **two-RTL-SDR scanning** (duplicate factory-default serial
+disambiguation, doctor warning, route open() to the right pyrtlsdr
+index) and adds a `scan --inject-detection` flag so the capture-on-
+detect pipeline can be exercised without a transmitter. Validated
+on real RTL-SDR hardware end-to-end (single + dual dongle).
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -78,7 +81,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **230 unit tests**, all passing, no hardware required (the URH
+- **238 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -904,7 +907,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 → v0.1.10
+### Landed in v0.1.2 → v0.1.11
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -998,6 +1001,29 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   detections into one event with one id; disappearance and
   re-appearance on different devices preserve the original event
   id for operator continuity.
+- **Two-RTL-SDR unblocked.** RTL-SDR dongles ship with the factory
+  default serial `00000001`; two un-flashed sticks collide in
+  pyrtlsdr's serial→index map. The pyrtlsdr backend now suffixes
+  duplicates with `#<idx>` (e.g. `00000001#0`, `00000001#1`),
+  parses that form in `open()` to call `RtlSdr(device_index=...)`
+  with the correct enumeration position, and `riotduck doctor`
+  surfaces the duplicate with an `rtl_eeprom -d N -s ...` hint.
+  `riotduck devices` now lists both physical dongles correctly.
+- **`scan --inject-detection FREQ_HZ`.** Fires one synthetic
+  Detection on the first ScannerAgent after `--inject-after`
+  seconds. Drives the normal `_dispatch_detections` → capture →
+  rtl_433 → URH → analysis pipeline so the multi-SDR capture-on-
+  detect flow can be exercised without a live transmitter.
+  Validated on hardware with two RTL-SDRs: the buffered-capture
+  fast path triggers, rtl_433 runs (no match on noise), URH runs,
+  the SQLite sink records the row.
+
+### Known limitations
+
+- pyrtlsdr's `close()` triggers a `libusb_mutex_unlock` assertion
+  on macOS process exit. Happens AFTER the session releases — all
+  useful work is complete by then — and is an upstream
+  libusb/pyrtlsdr threading interaction, not a riotduck regression.
 
 ### What I'd tackle next, in rough order
 

@@ -41,7 +41,13 @@ def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig
     return out
 
 
-async def run_scan(config: Config) -> None:
+async def run_scan(
+    config: Config,
+    *,
+    inject_detection_hz: float | None = None,
+    inject_after_s: float = 10.0,
+    inject_range: str | None = None,
+) -> None:
     bus = EventBus()
     manager = DeviceManager()
     records = manager.discover()
@@ -132,6 +138,25 @@ async def run_scan(config: Config) -> None:
     for a in agents:
         await a.start()
 
+    inject_task: asyncio.Task | None = None
+    if inject_detection_hz is not None and scanner_agents:
+        async def _inject_after_delay() -> None:
+            try:
+                logger.info(
+                    "fake-detection injector armed: {:.4f} MHz in {:.0f}s on {}",
+                    inject_detection_hz / 1e6, inject_after_s,
+                    scanner_agents[0].name,
+                )
+                await asyncio.sleep(inject_after_s)
+                await scanner_agents[0].inject_synthetic_detection(
+                    center_hz=inject_detection_hz, range_name=inject_range,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception("inject_synthetic_detection failed: {}", e)
+        inject_task = asyncio.create_task(_inject_after_delay(), name="inject")
+
     stop = asyncio.Event()
 
     def _signal_handler():
@@ -153,6 +178,10 @@ async def run_scan(config: Config) -> None:
     try:
         await stop.wait()
     finally:
+        if inject_task is not None:
+            inject_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await inject_task
         for a in agents:
             await a.stop()
         for t in sink_tasks:
