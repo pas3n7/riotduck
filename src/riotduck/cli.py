@@ -209,9 +209,35 @@ def doctor() -> None:
                 + (" [yellow](newer than active)[/yellow]" if newer else ""),
             )
 
-    t.add_row("urh_cli binary",
-              OK if shutil.which("urh_cli") is not None else MISSING,
-              "optional, URH-based demod")
+    # urh_cli — presence isn't enough; the file can be a stale Homebrew
+    # leftover whose shebang points to a since-uninstalled Python. Try
+    # to execute it (with a no-op flag) and capture the failure.
+    urh_path = shutil.which("urh_cli")
+    if urh_path is None:
+        t.add_row("urh_cli binary", MISSING, "optional, URH-based demod")
+    else:
+        import subprocess
+        try:
+            r = subprocess.run(
+                [urh_path, "--help"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode == 0:
+                t.add_row("urh_cli binary", OK,
+                          f"optional, URH-based demod · {urh_path}")
+            else:
+                # urh_cli usually exits 2 when --help is unrecognized;
+                # treat any non-crash exit as "responds, probably OK".
+                tail = (r.stderr or r.stdout).strip().splitlines()[-1] \
+                    if (r.stderr or r.stdout) else ""
+                t.add_row("urh_cli binary", WARN,
+                          f"exit {r.returncode} on --help — {tail[:60]}")
+        except (OSError, subprocess.SubprocessError) as e:
+            # Most useful failure: bad interpreter (stale shebang).
+            t.add_row(
+                "urh_cli binary", WARN,
+                f"[yellow]not executable[/yellow]: {e} · {urh_path}",
+            )
 
     mgr = DeviceManager()
     recs = mgr.discover()
