@@ -20,22 +20,36 @@ current status.
 
 ## Status
 
-v0.1 — Phases 1, 2, and the start of Phase 4 are in. **Validated on
+v0.1.8 — Phases 1, 2, and the start of Phase 4 are in. **Validated on
 real RTL-SDR hardware** end-to-end: sweep → baseline → dedup →
-capture → fingerprint → unknown-signal analysis. 65 unit tests;
-`pytest -q` runs in ~3 s.
+capture → rtl_433 → URH → unknown-signal analysis → library lookup.
+200 unit tests; `pytest -q` runs in ~5 s.
 
 What works today:
 - RTL-SDR streaming (via SoapySDR or pyrtlsdr; HackRF via SoapySDR
   not yet hardware-tested but the streaming path is in)
 - Per-bin rolling-baseline detection of appearance + disappearance,
-  with hysteresis and dedup
+  with hysteresis, dedup, and bin-cluster suppression that collapses
+  the ±N sidelobes of a strong emitter into one detection
 - Pre-detection ring buffer — captures contain the actual burst
   samples, not 400 ms of post-burst noise
-- rtl_433 fingerprinting via the FingerprintAgent
-- Unknown-signal analyzer agent: burst segmentation, bandwidth at
-  -3/-6/-20 dB, modulation classification (CW/OOK/FSK/FM),
-  symbol-rate via edge-spacing
+- I/Q captures with a `.meta.json` sidecar (sample rate, tune
+  center, originating detection) so offline `analyze` works without
+  flags
+- **Persistent baselines** across restarts (`.npz` per (range,
+  device), 24 h max age by default) — restarts skip warmup
+- Four-stage identification pipeline:
+  1. **rtl_433** for known protocols
+  2. **URH** as a second-stage demodulator (file mode, via URH's
+     bundled Python) when rtl_433 has no match
+  3. **Unknown-signal analyzer**: burst segmentation, bandwidth at
+     -3/-6/-20 dB, modulation classification
+     (CW/OOK/FSK/FM/BPSK/QPSK via M-th power cyclic test), symbol-
+     rate via edge-spacing
+  4. **User fingerprint library** — YAML of operator-curated
+     entries, scored against the analyzer's output
+- Notification sinks: stdout, JSONL, webhook, **SQLite** (indexed
+  durable history with retention + a `riotduck events` query CLI)
 - Synthetic SDR backend for hardware-free demos and tests
 
 Try it without an SDR:
@@ -56,17 +70,20 @@ sudo apt install rtl-sdr librtlsdr-dev \
                  soapysdr-module-rtlsdr \
                  soapysdr-module-hackrf \
                  python3-soapysdr \
-                 rtl-433
+                 rtl-433 \
+                 urh
 
 # --- macOS (Homebrew) ----------------------------------------------
-brew install librtlsdr hackrf soapysdr soapyrtlsdr soapyhackrf rtl_433
+brew install librtlsdr hackrf soapysdr soapyrtlsdr soapyhackrf rtl_433 urh
 ```
 
 Everything except SoapySDR is technically optional — riotduck falls
-back to `pyrtlsdr` if SoapySDR isn't present, and `rtl_433` is only
-required when you want fingerprint identification. SoapySDR is
-strongly recommended because it's the only path that supports both
-RTL-SDR and HackRF behind one abstraction.
+back to `pyrtlsdr` if SoapySDR isn't present, `rtl_433` is only
+required when you want named-protocol fingerprinting, and `urh` is
+only required if you want the second-stage demodulator to recover
+bits when rtl_433 misses. `riotduck doctor` actually executes
+`urh_cli --help` (not just a PATH probe) so stale Homebrew leftovers
+get flagged immediately.
 
 ### Python package
 
@@ -146,11 +163,20 @@ file. The file doesn't need to come from riotduck; rtl_433's test
 corpus is a useful regression source.
 
 ```bash
+# riotduck-produced captures have a .meta.json sidecar — no flags needed.
+riotduck analyze captures/2026-05-21/abc.cf32
+
+# Foreign cf32 — supply sample rate (and optionally center).
 riotduck analyze capture.cf32 -s 2400000 -f 433920000
+
 riotduck analyze capture.cf32 -s 2400000 --json    # one JSON per hit
+riotduck analyze capture.cf32 --no-urh             # rtl_433 only
 ```
 
-Exit code is 2 if rtl_433 isn't on `$PATH` (override with `--binary`).
+When rtl_433 has no hit, `analyze` falls through to URH and renders
+the modulation it inferred plus the first few decoded bit/hex
+messages. Exit code is 2 if rtl_433 isn't on `$PATH` (override with
+`--binary`); URH unavailability is a soft warning, not a hard fail.
 
 ## What you see on a live unknown signal
 
@@ -160,13 +186,15 @@ couldn't decode, riotduck produces:
 ```
 [detection.appearance]   ^ ism_433 @ 433.9080 MHz bw=8.0 kHz snr=31.1 dB id=3f0094b2 iq=captures/.../3f0094b2....cf32
 [identification]         ?? no rtl_433 match det=3f0094b2
+[identification]         URH demod: mod=ASK sps=500 n_msg=2 conf=0.50 det=3f0094b2
 [analysis.report]        >> analysis: mod=OOK bw_3dB=937 Hz sym_rate=6497 Hz det=3f0094b2
 ```
 
-That last line is the analyzer agent characterizing what rtl_433
-couldn't. From the detection + analysis you know: OOK modulation,
-~6.5 kbit/s, ~940 Hz of carrier bandwidth, 50 kHz off your tune
-center. Enough to feed straight into URH or write a custom decoder.
+The URH line is the second-stage decoder reporting what it recovered
+when rtl_433 had no decoder. The analyzer line characterizes the
+signal independently. Add a library entry once you know what the
+signal is (`library add --from-capture <cf32>`) and future bursts
+will publish `Identification(source="library")` with your name on it.
 
 ## Configuration
 
@@ -198,31 +226,56 @@ identification:
     enabled: true
     binary: rtl_433
   urh:
-    enabled: false              # stubbed for Phase 3
+    enabled: true               # second-stage demod on rtl_433 miss
+    binary: urh_cli
+
+library:
+  enabled: true
+  path: library.yaml
+  suggest_new: true             # paste-ready YAML in analysis notes
 
 notify:
   - sink: stdout
   - sink: jsonl
     path: events.jsonl
+  - sink: sqlite
+    path: riotduck.db           # indexed, queryable via `events`
   - sink: webhook
     url: https://hooks.example.com/riotduck
+
+storage:
+  captures_dir: captures
+  baselines_dir: baselines
+  baseline_persist: true        # restarts skip warmup
+  baseline_max_age_s: 86400
+  retain_events_days: 90
 ```
 
 ## CLI
 
 ```
-riotduck scan       # main detect+capture+identify loop
-riotduck devices    # list discovered SDRs
-riotduck ranges     # list configured + predefined ranges
-riotduck doctor     # environment / dependency check
-riotduck capture    # one-shot I/Q dump to .cf32
-riotduck analyze    # offline rtl_433 against a .cf32 file
+riotduck scan                       # main detect+capture+identify loop
+riotduck devices                    # list discovered SDRs
+riotduck ranges                     # configured + predefined ranges
+riotduck doctor                     # env / dependency check (probes URH)
+riotduck capture                    # one-shot I/Q dump to .cf32
+riotduck analyze <cf32>             # offline rtl_433 → URH → analyzer
+riotduck library list/show          # browse the fingerprint library
+riotduck library add/remove         # curate (incl. --from-capture)
+riotduck library import/export      # share libraries between machines
+riotduck baseline list/show/clear   # inspect persisted baselines
+riotduck events list/show           # query the SQLite event store
 ```
 
 Flags on `scan` and `devices`:
 - `--fake N` — bring up N synthetic SDRs
 - `--fake-profile <yaml>` — emitter profile for the synthetic SDR
 - `--config <path>` — override the user config
+
+Flags on `analyze`:
+- `-s / --samp-rate`, `-f / --center` — required if no sidecar
+- `--no-urh` — skip URH fallthrough on rtl_433 miss
+- `--json` — one JSON object per hit on stdout
 
 ## Development
 
@@ -234,14 +287,18 @@ ruff check src/                            # lint
 ```
 
 The tests cover config loading, FFT/DSP correctness, the detection
-state machine, the dedup tracker, the rtl_433 wrapper (mocked
-subprocess), the analyze CLI, the fingerprint and analysis agents,
-the buffered-capture path, the notification sink (regression against
-a real bug where identifications were silently dropped), the
-classifier (burst segmentation, bandwidth, modulation, symbol rate
-on synthesized known-modulation signals), and the synthetic SDR
-backend. They do not require any SDR hardware or the `rtl_433`
-binary.
+state machine + bin-cluster suppression, the dedup tracker, the
+rtl_433 and URH wrappers (mocked subprocess for unit tests + one
+self-skipping end-to-end test against the real URH if installed),
+the analyze CLI in both rtl_433 and URH-fallthrough modes, the
+fingerprint and analysis agents, the buffered-capture path, the
+capture sidecar, persistent baselines (snapshot round-trip + shape
+guard), the SQLite event-store sink + `events` CLI, the library
+(scoring, CRUD CLI, import/export), the notification sinks, the
+classifier (burst segmentation, bandwidth, modulation including
+BPSK/QPSK, symbol rate on synthesized signals), and the synthetic
+SDR backend. They do not require SDR hardware; the URH end-to-end
+test self-skips when URH isn't reachable.
 
 ## Layout
 
@@ -253,8 +310,10 @@ src/riotduck/
   dsp.py               # FFT, windowing, decimation, dBFS helpers
   scanner.py           # sweep planning + execution
   baseline.py          # per-bin rolling stats + state machine
+                       #   + bin-cluster shadow suppression
   dedup.py             # re-observation / event tracker
   capture.py           # inline I/Q capture on detection
+  library.py           # user fingerprint library (load/save/match)
   runner.py            # top-level wiring (bus + agents + sinks)
   cli.py               # click entry points
   sdr/
@@ -265,21 +324,30 @@ src/riotduck/
     manager.py         # discovery + reservation
   agents/
     base.py            # async Agent lifecycle
-    scanner_agent.py   # one per scanning SDR (capture-on-detect)
-    fingerprint_agent.py
-    analysis_agent.py  # runs on rtl_433 misses
-  notify/              # stdout / jsonl / webhook sinks
-  fingerprint/         # rtl_433 wrapper, URH stub
-  storage/             # cf32 capture file layout
+    scanner_agent.py   # one per scanning SDR; restores + persists baselines
+    fingerprint_agent.py   # rtl_433, then URH on miss
+    analysis_agent.py  # runs on rtl_433+URH misses; library lookup
+  notify/
+    base.py            # stdout / jsonl / webhook
+    sqlite.py          # SQLite event store + retention sweeper
+  fingerprint/
+    rtl_433.py         # rtl_433 subprocess wrapper
+    urh.py             # URH file-mode wrapper (subprocesses into
+                       #   URH's bundled libexec Python)
+    _urh_runner.py     # driver script executed by URH's Python
+  storage/
+    files.py           # cf32 capture file layout + .meta.json sidecar
+    baselines.py       # per-(range,device) .npz snapshots
   analysis/
-    classifier.py      # burst seg + BW + modulation + symbol rate
+    classifier.py      # burst seg + BW + modulation (incl. BPSK/QPSK)
+                       #   + symbol rate
 config/
   default.yaml         # default user config
   ism_bands.yaml       # predefined range library (18 bands)
   fake_profile.yaml    # sample synthetic emitter profile
 etc/udev/rules.d/
   99-riotduck.rules    # Linux device permissions
-tests/                 # 65 unit tests, no hardware required
+tests/                 # 200 unit tests, no hardware required
 ```
 
 ## Legal note
