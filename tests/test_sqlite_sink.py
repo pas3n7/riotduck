@@ -291,3 +291,46 @@ def test_events_show_missing(tmp_path: Path):
     ])
     assert r.exit_code == 1
     assert "no detection matching" in r.output
+
+
+def test_events_show_renders_urh_messages(tmp_path: Path):
+    """A URH identification with messages should render a hex/bits table
+    instead of dumping the raw JSON."""
+    from riotduck.notify.sqlite import (
+        _insert_detection,
+        _insert_identification,
+    )
+    db = tmp_path / "events.db"
+    conn = open_db(db)
+    try:
+        d = _det()
+        _insert_detection(conn, d)
+        urh_decoded = {
+            "modulation": "ASK",
+            "samples_per_symbol": 500,
+            "center": 0.18,
+            "noise_threshold": 0.0,
+            "n_messages": 2,
+            "messages": [
+                {"bits": "10101010" * 4, "hex": "aa" * 4, "len": 32},
+                {"bits": "11110000" * 4, "hex": "f0" * 4, "len": 32},
+            ],
+            "notes": "2 message(s)",
+        }
+        _insert_identification(conn, Identification(
+            detection_id=d.id, source="urh",
+            device_class=None, decoded=urh_decoded, confidence=0.5,
+        ))
+    finally:
+        conn.close()
+
+    r = _wide_runner().invoke(main,
+        ["events", "show", d.id[:8], "--db", str(db)])
+    assert r.exit_code == 0, r.output
+    # Header line.
+    assert "mod=ASK" in r.output and "sps=500" in r.output
+    # Both hex previews appear.
+    assert "aa" in r.output and "f0" in r.output
+    # The raw JSON blob is NOT dumped verbatim — the default k=v
+    # fallback would emit `messages=[{...}]` literally.
+    assert "messages=[{" not in r.output

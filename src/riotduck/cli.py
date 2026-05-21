@@ -286,6 +286,10 @@ def capture(center: float, samp_rate: float, duration: float, serial: str | None
               help="Tune-center frequency in Hz. Auto-loaded from sidecar if absent.")
 @click.option("--binary", default=None,
               help="Override rtl_433 binary path; defaults to first on PATH.")
+@click.option("--urh-binary", default=None,
+              help="Override urh_cli binary path; defaults to first on PATH.")
+@click.option("--no-urh", is_flag=True,
+              help="Skip URH fallthrough even if URH is reachable.")
 @click.option("--timeout", "timeout_s", type=float, default=60.0, show_default=True,
               help="Per-tool timeout in seconds.")
 @click.option("--json", "json_out", is_flag=True,
@@ -293,6 +297,7 @@ def capture(center: float, samp_rate: float, duration: float, serial: str | None
 @click.pass_context
 def analyze(ctx: click.Context, iq_path: str, samp_rate: float | None,
             center: float | None, binary: str | None,
+            urh_binary: str | None, no_urh: bool,
             timeout_s: float, json_out: bool) -> None:
     """Offline: run the identification pipeline against an I/Q file.
 
@@ -380,29 +385,104 @@ def analyze(ctx: click.Context, iq_path: str, samp_rate: float | None,
             + result.stderr.strip().splitlines()[-1]
         )
 
-    if not result.hits:
+    if result.hits:
+        if json_out:
+            for h in result.hits:
+                print(_json.dumps({
+                    "source": "rtl_433",
+                    "model": h.model,
+                    "decoded": h.decoded,
+                    "confidence": h.confidence,
+                }))
+            return
+        t = Table(title=f"rtl_433 hits ({len(result.hits)})")
+        t.add_column("model")
+        t.add_column("fields")
+        for h in result.hits:
+            # Drop fields that are mostly noise for human reading.
+            skip = {"time", "model", "mod", "freq", "freq1", "freq2", "rssi",
+                    "snr", "noise"}
+            kv = ", ".join(f"{k}={v}" for k, v in h.decoded.items() if k not in skip)
+            t.add_row(h.model, kv)
+        console.print(t)
+        return
+
+    # rtl_433 missed — try URH if available and not disabled.
+    if no_urh:
         if json_out:
             print(_json.dumps({"hits": [], "returncode": result.returncode}))
         else:
-            console.print("[yellow]no rtl_433 hits[/yellow]")
+            console.print("[yellow]no rtl_433 hits[/yellow] (URH skipped)")
+        return
+
+    urh_bin = (
+        urh_binary
+        or (loaded.identification.urh.binary if loaded else None)
+        or "urh_cli"
+    )
+    from riotduck.fingerprint.urh import _find_urh_python
+    from riotduck.fingerprint.urh import run_on_file as urh_run_on_file
+    if _find_urh_python(urh_bin) is None:
+        if json_out:
+            print(_json.dumps({"hits": [], "returncode": result.returncode,
+                               "urh": "unreachable"}))
+        else:
+            console.print(
+                "[yellow]no rtl_433 hits[/yellow] · "
+                "[dim]URH not reachable; install/repair via `brew install urh`[/dim]"
+            )
+        return
+
+    if not json_out:
+        console.print(f"[cyan]URH[/cyan] fallback on {iq_path}")
+    urh_hits = urh_run_on_file(
+        iq_path, samp_rate=samp_rate, binary=urh_bin, timeout_s=timeout_s,
+    )
+
+    if not urh_hits:
+        if json_out:
+            print(_json.dumps({"hits": [], "returncode": result.returncode,
+                               "urh": "no_hit"}))
+        else:
+            console.print("[yellow]no URH hit either[/yellow]")
         return
 
     if json_out:
-        for h in result.hits:
-            print(_json.dumps({"model": h.model, "decoded": h.decoded,
-                               "confidence": h.confidence}))
+        for h in urh_hits:
+            print(_json.dumps({
+                "source": "urh",
+                "modulation": h.modulation,
+                "samples_per_symbol": h.samples_per_symbol,
+                "center": h.center,
+                "noise_threshold": h.noise_threshold,
+                "messages": [
+                    {"bits": m.bits, "hex": m.hex, "len": m.bit_count}
+                    for m in h.messages
+                ],
+                "confidence": h.confidence,
+            }))
         return
 
-    t = Table(title=f"rtl_433 hits ({len(result.hits)})")
-    t.add_column("model")
-    t.add_column("fields")
-    for h in result.hits:
-        # Drop fields that are mostly noise for human reading.
-        skip = {"time", "model", "mod", "freq", "freq1", "freq2", "rssi",
-                "snr", "noise"}
-        kv = ", ".join(f"{k}={v}" for k, v in h.decoded.items() if k not in skip)
-        t.add_row(h.model, kv)
+    t = Table(title=f"URH demod ({len(urh_hits[0].messages)} message(s))")
+    t.add_column("#")
+    t.add_column("len")
+    t.add_column("hex (head)")
+    t.add_column("bits (head)")
+    h = urh_hits[0]
+    console.print(
+        f"[bold]URH:[/bold] mod={h.modulation} sps={h.samples_per_symbol} "
+        f"center={h.center:.3f}" + (f" noise={h.noise_threshold:.4f}"
+                                    if h.noise_threshold is not None else "")
+    )
+    for i, m in enumerate(h.messages[:16]):
+        t.add_row(
+            str(i), str(m.bit_count),
+            m.hex[:32] + ("…" if len(m.hex) > 32 else ""),
+            m.bits[:48] + ("…" if len(m.bits) > 48 else ""),
+        )
     console.print(t)
+    if len(h.messages) > 16:
+        console.print(f"[dim]+ {len(h.messages) - 16} more messages[/dim]")
 
 
 @main.group()
@@ -779,8 +859,45 @@ def events_show(ctx: click.Context, detection_id: str, db_path: str | None) -> N
                 f"conf={i['confidence']:.2f}  ts={_fmt_ts(i['ts'])}"
             )
             decoded = _json.loads(i["decoded_json"]) if i["decoded_json"] else {}
-            for k, v in list(decoded.items())[:6]:
-                console.print(f"      {k}={v}")
+            if i["source"] == "urh" and decoded.get("messages"):
+                # URH stuffs an array of {bits, hex, len} under "messages";
+                # render the metadata then a small table of the first few.
+                mod = decoded.get("modulation") or "?"
+                sps = decoded.get("samples_per_symbol") or "?"
+                center_v = decoded.get("center")
+                nt = decoded.get("noise_threshold")
+                tail = ""
+                if center_v is not None:
+                    tail += f" center={center_v:.3f}"
+                if nt is not None:
+                    tail += f" noise={nt:.4f}"
+                console.print(
+                    f"      mod={mod}  sps={sps}  n_messages="
+                    f"{decoded.get('n_messages', len(decoded['messages']))}{tail}"
+                )
+                msgs = decoded["messages"]
+                mt = Table(show_header=True, header_style="dim", padding=(0, 1))
+                mt.add_column("#")
+                mt.add_column("len")
+                mt.add_column("hex (head)")
+                mt.add_column("bits (head)")
+                for j, m in enumerate(msgs[:8]):
+                    mt.add_row(
+                        str(j), str(m.get("len", "?")),
+                        (m.get("hex") or "")[:32]
+                        + ("…" if len(m.get("hex") or "") > 32 else ""),
+                        (m.get("bits") or "")[:48]
+                        + ("…" if len(m.get("bits") or "") > 48 else ""),
+                    )
+                console.print(mt)
+                if len(msgs) > 8:
+                    console.print(f"      [dim]+ {len(msgs) - 8} more messages[/dim]")
+            else:
+                # Default rendering: first few key=value pairs.
+                for k, v in list(decoded.items())[:6]:
+                    if k == "_capture":
+                        continue
+                    console.print(f"      {k}={v}")
 
     ars = list(conn.execute(
         "SELECT * FROM analysis_reports WHERE detection_id = ? ORDER BY ts",

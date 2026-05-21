@@ -139,3 +139,115 @@ def test_analyze_json_mode(dummy_cf32: Path):
     parsed = json.loads(json_lines[0])
     assert parsed["model"] == "LaCrosse"
     assert parsed["confidence"] == 1.0
+
+
+# ---------- URH fallthrough ----------
+
+def test_analyze_falls_through_to_urh_on_rtl_433_miss(
+    dummy_cf32: Path, tmp_path: Path,
+):
+    """rtl_433 returns no hits → analyze invokes URH and renders its result."""
+    from riotduck.fingerprint.urh import UrhHit, UrhMessage
+    runner = CliRunner()
+    urh_hit = UrhHit(
+        modulation="ASK", samples_per_symbol=500,
+        center=0.18, noise_threshold=0.0,
+        messages=[
+            UrhMessage(bits="10101010", hex="aa", bit_count=8),
+            UrhMessage(bits="11110000", hex="f0", bit_count=8),
+        ],
+        confidence=0.5, notes="2 message(s)",
+    )
+    fake_python = tmp_path / "py"
+    fake_python.write_text("")
+    with patch("riotduck.cli.shutil.which", return_value="/fake/rtl_433"), \
+         patch("riotduck.fingerprint.rtl_433.run_on_file",
+               return_value=Rtl433Result(returncode=0, hits=[])), \
+         patch("riotduck.fingerprint.urh._find_urh_python", return_value=fake_python), \
+         patch("riotduck.fingerprint.urh.run_on_file", return_value=[urh_hit]):
+        r = runner.invoke(
+            main,
+            ["analyze", str(dummy_cf32), "-s", "1000000"],
+        )
+    assert r.exit_code == 0, r.output
+    assert "URH fallback" in r.output
+    assert "mod=ASK" in r.output
+    assert "aa" in r.output and "f0" in r.output
+
+
+def test_analyze_no_urh_flag_skips_urh(dummy_cf32: Path):
+    runner = CliRunner()
+    with patch("riotduck.cli.shutil.which", return_value="/fake/rtl_433"), \
+         patch("riotduck.fingerprint.rtl_433.run_on_file",
+               return_value=Rtl433Result(returncode=0, hits=[])), \
+         patch("riotduck.fingerprint.urh.run_on_file") as urh_call:
+        r = runner.invoke(
+            main,
+            ["analyze", str(dummy_cf32), "-s", "1000000", "--no-urh"],
+        )
+    assert r.exit_code == 0
+    assert "URH skipped" in r.output
+    urh_call.assert_not_called()
+
+
+def test_analyze_urh_unreachable_message(dummy_cf32: Path):
+    runner = CliRunner()
+    with patch("riotduck.cli.shutil.which", return_value="/fake/rtl_433"), \
+         patch("riotduck.fingerprint.rtl_433.run_on_file",
+               return_value=Rtl433Result(returncode=0, hits=[])), \
+         patch("riotduck.fingerprint.urh._find_urh_python", return_value=None):
+        r = runner.invoke(
+            main,
+            ["analyze", str(dummy_cf32), "-s", "1000000"],
+        )
+    assert r.exit_code == 0
+    assert "URH not reachable" in r.output
+
+
+def test_analyze_urh_no_hit(dummy_cf32: Path, tmp_path: Path):
+    """URH was reachable but produced nothing — clean message, no crash."""
+    fake_python = tmp_path / "py"
+    fake_python.write_text("")
+    runner = CliRunner()
+    with patch("riotduck.cli.shutil.which", return_value="/fake/rtl_433"), \
+         patch("riotduck.fingerprint.rtl_433.run_on_file",
+               return_value=Rtl433Result(returncode=0, hits=[])), \
+         patch("riotduck.fingerprint.urh._find_urh_python", return_value=fake_python), \
+         patch("riotduck.fingerprint.urh.run_on_file", return_value=[]):
+        r = runner.invoke(
+            main,
+            ["analyze", str(dummy_cf32), "-s", "1000000"],
+        )
+    assert r.exit_code == 0
+    assert "no URH hit either" in r.output
+
+
+def test_analyze_json_mode_includes_urh(dummy_cf32: Path, tmp_path: Path):
+    from riotduck.fingerprint.urh import UrhHit, UrhMessage
+    fake_python = tmp_path / "py"
+    fake_python.write_text("")
+    runner = CliRunner()
+    urh_hit = UrhHit(
+        modulation="ASK", samples_per_symbol=500,
+        center=0.18, noise_threshold=0.0,
+        messages=[UrhMessage(bits="10101010", hex="aa", bit_count=8)],
+        confidence=0.5, notes="1 message(s)",
+    )
+    with patch("riotduck.cli.shutil.which", return_value="/fake/rtl_433"), \
+         patch("riotduck.fingerprint.rtl_433.run_on_file",
+               return_value=Rtl433Result(returncode=0, hits=[])), \
+         patch("riotduck.fingerprint.urh._find_urh_python", return_value=fake_python), \
+         patch("riotduck.fingerprint.urh.run_on_file", return_value=[urh_hit]):
+        r = runner.invoke(
+            main,
+            ["analyze", str(dummy_cf32), "-s", "1000000", "--json"],
+        )
+    assert r.exit_code == 0
+    json_lines = [
+        l for l in r.output.splitlines()
+        if l.startswith("{") and '"source": "urh"' in l
+    ]
+    assert len(json_lines) == 1
+    parsed = json.loads(json_lines[0])
+    assert parsed["modulation"] == "ASK"
+    assert parsed["messages"][0]["hex"] == "aa"
