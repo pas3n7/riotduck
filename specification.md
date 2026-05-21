@@ -1,14 +1,13 @@
 # riotduck — RF Anomaly Detection System
 
-**Status:** v0.1.7 — Phases 1, 2, the start of Phase 4, and the user
+**Status:** v0.1.8 — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. v0.1.2 added capture sidecar metadata +
 `library add/remove`; v0.1.3 added persistent baselines; v0.1.4 added
-BPSK/QPSK detection in the unknown-signal classifier; v0.1.5 added
-`baseline list/show/clear`; v0.1.6 added a SQLite event store sink
-plus a `riotduck events list/show` query CLI; v0.1.7 added
-`library import/export` so libraries can be merged across machines
-or shared via a bundle file. Validated on real RTL-SDR hardware
-end-to-end.
+BPSK/QPSK detection; v0.1.5 added `baseline list/show/clear`; v0.1.6
+added the SQLite event store sink plus `events list/show`; v0.1.7
+added `library import/export`; v0.1.8 wired URH as a real second-
+stage demodulator (file mode, via URH's bundled Python). Validated
+on real RTL-SDR hardware end-to-end.
 **Owner:** Larry
 **Date:** 2026-05-15
 
@@ -32,16 +31,21 @@ What works today:
   `captures/YYYY-MM-DD/<detection_id>.cf32`, with a `.meta.json`
   sidecar recording sample rate, tune center, and the originating
   detection's properties so offline `analyze` works without flags.
-- **Three-stage identification stack** (see §7):
+- **Four-stage identification stack** (see §7):
   - **rtl_433** subprocess wrapper + async FingerprintAgent for
     known protocols.
-  - **Unknown-signal analyzer agent** for rtl_433 misses — burst
-    segmentation, bandwidth at -3/-6/-20 dB, modulation
-    classification (CW/OOK/FSK/FM/BPSK/QPSK), symbol-rate via
-    edge-spacing.
+  - **URH file-mode demod** as the second decoder: when rtl_433 has
+    no hit, the agent invokes URH's auto-detect + ProtocolAnalyzer
+    through URH's bundled Python and emits an
+    `Identification(source="urh")` carrying the modulation params
+    URH inferred plus the decoded bit/hex streams.
+  - **Unknown-signal analyzer agent** for cases neither decoder
+    handled — burst segmentation, bandwidth at -3/-6/-20 dB,
+    modulation classification (CW/OOK/FSK/FM/BPSK/QPSK), symbol-
+    rate via edge-spacing.
   - **User fingerprint library**: YAML file of operator-curated
-    entries matched against the analyzer's output. Hits publish a
-    second `Identification(source="library")`; misses include a
+    entries matched against the analyzer's output. Hits publish an
+    `Identification(source="library")`; misses include a
     paste-ready candidate YAML block in the report.
 - Notification sinks: stdout, JSONL, **SQLite**, webhook. Single-
   drain-per-subscription pattern (regression-tested against a
@@ -68,14 +72,13 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **184 unit tests**, all passing, no hardware required.
+- **194 unit tests**, all passing, no hardware required (the URH
+  end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
 
 - HackRF `hackrf_sweep` fast path and hardware-tested HackRF
   streaming (Phase 3).
-- URH integration — wired through config but the demod call is a
-  stub (Phase 3).
 - Multi-SDR orchestration with dedicated CaptureAgent and dynamic
   device reassignment (Phase 4). Today, one ScannerAgent per device
   sweeps every range and captures inline; dedup is per-agent and
@@ -895,7 +898,7 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
    signal, which made the false-positive pattern obvious. Concrete
    followup: bin-cluster suppression at detect time (§16a item 3).
 
-### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7
+### Landed in v0.1.2 / v0.1.3 / v0.1.4 / v0.1.5 / v0.1.6 / v0.1.7 / v0.1.8
 
 - **Capture sidecar metadata.** `<id>.meta.json` is now written next
   to every `.cf32` with samp_rate, capture tune center, duration,
@@ -944,6 +947,19 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   library (or a `--tag` / `--id` filtered subset) to a portable
   bundle. The two together close the loop for sharing curated
   fingerprints between machines or backing up a working library.
+- **URH file-mode demod.** Replaces the long-standing stub. URH's
+  `urh_cli` is a live-TX/RX tool with no file-mode demod, so we
+  invoke URH's bundled `libexec/bin/python` (located by reading
+  `urh_cli`'s shebang) against a small driver script that runs
+  `Signal(...).auto_detect()` + `ProtocolAnalyzer.get_protocol_
+  from_signal()` and prints JSON. The wrapper parses that into
+  `UrhHit` and the FingerprintAgent publishes
+  `Identification(source="urh")` carrying modulation / sps / center
+  / noise threshold plus the first 16 decoded messages. URH only
+  runs on rtl_433 misses, so we never double-emit for protocols
+  rtl_433 already handles. `riotduck doctor` now actually executes
+  `urh_cli --help` (5s timeout) to catch stale-shebang installs
+  that pass a PATH-presence check but fail every real call.
 
 ### What I'd tackle next, in rough order
 

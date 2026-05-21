@@ -107,7 +107,21 @@ class StdoutSink(NotificationSink):
                 flush=True,
             )
         elif isinstance(payload, Identification):
-            if payload.device_class is None:
+            if payload.source == "urh" and payload.confidence > 0:
+                # URH hits never name a protocol — render the demod
+                # summary (modulation + bit count) so the operator
+                # sees what URH actually recovered.
+                d = payload.decoded or {}
+                mod = d.get("modulation") or "?"
+                n_msg = d.get("n_messages", 0)
+                sps = d.get("samples_per_symbol", "?")
+                print(
+                    f"[{topic}] URH demod: mod={mod} sps={sps} "
+                    f"n_msg={n_msg} conf={payload.confidence:.2f} "
+                    f"det={payload.detection_id[:8]}",
+                    flush=True,
+                )
+            elif payload.device_class is None:
                 print(
                     f"[{topic}] ?? no {payload.source} match "
                     f"det={payload.detection_id[:8]}",

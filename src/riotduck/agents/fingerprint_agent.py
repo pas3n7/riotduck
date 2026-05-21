@@ -1,17 +1,22 @@
-"""Fingerprint agent: subscribes to capture.result, runs rtl_433.
+"""Fingerprint agent: subscribes to capture.result, runs rtl_433 then URH.
 
 Per CaptureResult:
   1. Run rtl_433 against the I/Q file (file mode, with samp_rate +
      center hint).
   2. For each decoded packet, emit one Identification event tagged
      with the original detection_id.
-  3. On zero hits, emit a single "no match" Identification with
-     source=rtl_433, device_class=None, confidence=0.0 so downstream
-     analyzers know the fingerprinter ran but came up empty.
+  3. On zero rtl_433 hits, emit a single "no match" Identification
+     with source=rtl_433 so downstream analyzers know the
+     fingerprinter ran but came up empty.
+  4. If rtl_433 missed AND `urh.enabled`, run URH as a second-stage
+     demodulator. URH publishes its own Identification(source="urh")
+     with the decoded bits in `decoded` so the operator can see what
+     URH recovered even when rtl_433 has no protocol decoder for it.
 
-URH integration is gated on the rtl_433 result: when there are no
-rtl_433 hits and `urh.enabled`, the agent will fall through to URH
-(stubbed for Phase 3).
+URH is a heuristic decoder: it tells you "this looks like ASK at N
+samples/symbol; here are the bits" without naming a protocol. We
+expose it as a strictly-after-rtl_433 fallback so we don't double-
+emit identifications for protocols rtl_433 already handles.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from riotduck.bus import EventBus
 from riotduck.config import IdentificationConfig
 from riotduck.events import CaptureResult, Identification, Topics
 from riotduck.fingerprint.rtl_433 import run_on_file
+from riotduck.fingerprint.urh import run_on_file as urh_run_on_file
 
 
 class FingerprintAgent(Agent):
@@ -49,12 +55,16 @@ class FingerprintAgent(Agent):
                     logger.exception("fingerprint handler failed: {}", e)
 
     async def _handle(self, cap: CaptureResult) -> None:
+        rtl_433_hit = False
         if self.id_cfg.rtl_433.enabled:
-            await self._run_rtl_433(cap)
+            rtl_433_hit = await self._run_rtl_433(cap)
         else:
             logger.debug("rtl_433 disabled; skipping fingerprint for {}", cap.detection_id)
+        if not rtl_433_hit and self.id_cfg.urh.enabled:
+            await self._run_urh(cap)
 
-    async def _run_rtl_433(self, cap: CaptureResult) -> None:
+    async def _run_rtl_433(self, cap: CaptureResult) -> bool:
+        """Returns True if rtl_433 produced at least one named hit."""
         binary = self.id_cfg.rtl_433.binary or "rtl_433"
         result = await asyncio.to_thread(
             run_on_file,
@@ -82,19 +92,68 @@ class FingerprintAgent(Agent):
                     confidence=hit.confidence,
                 )
                 await self.bus.publish(Topics.IDENTIFICATION, ident)
-        else:
+            return True
+        ident = Identification(
+            detection_id=cap.detection_id,
+            source="rtl_433",
+            device_class=None,
+            decoded={
+                "returncode": result.returncode,
+                "stderr_tail": result.stderr[-500:],
+                "_capture": cap_meta,
+            },
+            confidence=0.0,
+        )
+        await self.bus.publish(Topics.IDENTIFICATION, ident)
+        return False
+
+    async def _run_urh(self, cap: CaptureResult) -> None:
+        binary = self.id_cfg.urh.binary or "urh_cli"
+        hits = await asyncio.to_thread(
+            urh_run_on_file, cap.path, cap.samp_rate, binary=binary,
+        )
+        cap_meta = {
+            "iq_path": cap.path,
+            "samp_rate": cap.samp_rate,
+            "center_hz": cap.center_hz,
+            "duration_s": cap.duration_s,
+        }
+        if not hits:
+            # URH was unreachable or produced no output. Emit a single
+            # "no match" so consumers know URH ran (or attempted to).
             ident = Identification(
                 detection_id=cap.detection_id,
-                source="rtl_433",
+                source="urh",
                 device_class=None,
-                decoded={
-                    "returncode": result.returncode,
-                    "stderr_tail": result.stderr[-500:],
-                    "_capture": cap_meta,
-                },
+                decoded={"_capture": cap_meta, "notes": "no URH hit"},
                 confidence=0.0,
             )
             await self.bus.publish(Topics.IDENTIFICATION, ident)
-            if self.id_cfg.urh.enabled:
-                logger.debug("rtl_433 miss for {}; URH fallback not yet implemented",
-                             cap.detection_id)
+            return
+        for h in hits:
+            # URH doesn't name a protocol — `device_class` stays None
+            # for now; downstream analyzers / the user-curated library
+            # are still responsible for putting a name on it. We pack
+            # the bit/hex streams under `decoded` so the JSONL / SQLite
+            # sinks preserve them.
+            decoded = {
+                "modulation": h.modulation,
+                "samples_per_symbol": h.samples_per_symbol,
+                "center": h.center,
+                "noise_threshold": h.noise_threshold,
+                "n_messages": len(h.messages),
+                "messages": [
+                    {"bits": m.bits, "hex": m.hex, "len": m.bit_count}
+                    for m in h.messages[:16]    # keep payload bounded
+                ],
+                "notes": h.notes,
+                "_capture": cap_meta,
+            }
+            ident = Identification(
+                detection_id=cap.detection_id,
+                source="urh",
+                device_class=None,
+                decoded=decoded,
+                confidence=h.confidence,
+            )
+            await self.bus.publish(Topics.IDENTIFICATION, ident)
