@@ -81,7 +81,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **238 unit tests**, all passing, no hardware required (the URH
+- **241 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -1024,6 +1024,22 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   on macOS process exit. Happens AFTER the session releases — all
   useful work is complete by then — and is an upstream
   libusb/pyrtlsdr threading interaction, not a riotduck regression.
+
+### libusb threading on macOS (v0.1.11.1)
+
+A real crash showed up the first time two RTL-SDRs ran concurrently:
+mid-run, an `asyncio_1` worker thread aborted in
+`libusb_unlock_event_waiters`. The macOS libusb darwin backend's
+sync-transfer path mishandles concurrent calls from multiple
+threads against the same libusb context. Fix: every ScannerAgent
+now owns a dedicated single-thread executor, and the sweep + retune-
+capture paths route through it via `_run_in_device_thread`. All
+libusb calls for a given device originate from the same OS thread;
+different devices each get their own. Verified by running a 15-second
+two-RTL-SDR scan with `--inject-detection`: clean exit, no crash
+report. Pure file I/O (sweep recorder writes, baseline saves)
+stays on the default executor so the device thread isn't blocked
+by disk.
 
 ### What I'd tackle next, in rough order
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from loguru import logger
@@ -81,6 +82,13 @@ class ScannerAgent(Agent):
         self._session = None             # exposed for synthetic-detection injection
         self._last_baseline_save_mono: float = 0.0
         self._recorders: dict[str, SweepRecorder] = {}
+        # Per-device single-thread executor. The libusb darwin backend
+        # asserts in libusb_unlock_event_waiters when two threads do
+        # concurrent sync bulk transfers; running every libusb call for
+        # this device on one dedicated thread sidesteps the bug while
+        # keeping different devices independent. Created lazily in
+        # run() so test-only construction stays free.
+        self._executor: ThreadPoolExecutor | None = None
         if self.storage_cfg.record_sweeps:
             for r in ranges:
                 self._recorders[r.name] = SweepRecorder(
@@ -89,6 +97,16 @@ class ScannerAgent(Agent):
                     device_serial=device_serial,
                     chunk_frames=self.storage_cfg.sweep_chunk_frames,
                 )
+
+    async def _run_in_device_thread(self, fn, *args):
+        """Submit `fn(*args)` to this agent's dedicated worker thread."""
+        if self._executor is None:
+            # Tests may call methods that hit this path without first
+            # calling run(); fall back to asyncio.to_thread so the
+            # behavior is unchanged outside the agent's run lifecycle.
+            return await asyncio.to_thread(fn, *args)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn, *args)
 
     def _baseline_path_for(self, range_name: str) -> Path:
         return baseline_path(
@@ -130,6 +148,9 @@ class ScannerAgent(Agent):
         return n
 
     async def run(self) -> None:
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"sdr-{self.device_serial}",
+        )
         session = self.manager.acquire(self.device_serial, holder=self.name)
         self._session = session
         try:
@@ -154,7 +175,7 @@ class ScannerAgent(Agent):
                         break
                     started = time.monotonic()
                     try:
-                        frame = await asyncio.to_thread(scanner.sweep, plan)
+                        frame = await self._run_in_device_thread(scanner.sweep, plan)
                     except Exception as e:
                         logger.exception("sweep failed for {}: {}", plan.range_cfg.name, e)
                         await asyncio.sleep(0.5)
@@ -201,6 +222,11 @@ class ScannerAgent(Agent):
                                      self.name, e)
             self._session = None
             self.manager.release(self.device_serial, session)
+            if self._executor is not None:
+                # Single-thread executor: wait for any in-flight libusb
+                # call to finish so we don't tear it down mid-transfer.
+                self._executor.shutdown(wait=True)
+                self._executor = None
 
     async def inject_synthetic_detection(
         self,
@@ -287,6 +313,8 @@ class ScannerAgent(Agent):
         if self._scanner is not None:
             tune = self._scanner.find_capture_for_freq(detection.center_hz)
             if tune is not None:
+                # Pure file I/O — doesn't touch libusb. Use the default
+                # executor so the device thread stays free for sweeps.
                 cap = await asyncio.to_thread(
                     capture_from_buffer, tune, detection, self.captures_dir
                 )
@@ -296,14 +324,15 @@ class ScannerAgent(Agent):
                     return
 
         # Fallback: retune + re-read. Loses the burst on short
-        # transmissions but is correct for steady emitters.
+        # transmissions but is correct for steady emitters. Goes
+        # through the device thread (touches libusb).
         samp_rate = choose_capture_samp_rate(
             detection,
             rng.samp_rate,
             session.info.samp_rates or (2.4e6,),
         )
         gain = {k: v for k, v in rng.gain.model_dump().items() if v is not None}
-        cap = await asyncio.to_thread(
+        cap = await self._run_in_device_thread(
             capture_for_detection,
             session,
             detection,
