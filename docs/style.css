@@ -119,6 +119,19 @@ nav.topnav a.nav-link:hover { color: var(--text); border-bottom-color: var(--tex
 
 .hero .accent { color: var(--green); font-weight: 600; }
 
+.hero .version {
+  display: inline-block;
+  margin-top: 14px;
+  padding: 4px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--green);
+  background: rgba(61, 245, 138, 0.08);
+  border: 1px solid rgba(61, 245, 138, 0.25);
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+
 .cta-row {
   display: flex;
   gap: 12px;
