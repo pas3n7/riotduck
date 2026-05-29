@@ -26,10 +26,15 @@ See [`specification.md`](specification.md) for the full design.
 
 ## Status
 
-**v0.1.11.1** — Phases 1, 2, the start of Phase 4, and the user
+**v0.1.12** — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. Validated end-to-end on real RTL-SDR
-hardware including a **two-RTL-SDR concurrent** scan.
-**241 unit tests**, all passing, no hardware required.
+hardware including a **two-RTL-SDR concurrent** scan against a live
+433.92 MHz transmitter: cross-agent dedup folds matching detections
+across both dongles into one event, the four-stage identification
+pipeline runs, URH recovers the bit/hex stream rtl_433 can't decode,
+and the auto-curation tracker promotes the signal to a candidate
+library entry after the operator presses the button a few times.
+**246 unit tests**, all passing, no hardware required.
 
 What works today:
 
@@ -60,7 +65,9 @@ What works today:
   preserved across disappearance/reappearance on different devices.
 - **Auto-curated library candidates** — repeated unknown signals
   with stable features write paste-ready entries to
-  `library_candidates.yaml`.
+  `library_candidates.yaml`. The raw-appearance counter lives
+  upstream of the per-event-id dedup, so cross-agent folding
+  doesn't hide repeat presses from the promotion threshold.
 - **Sweep recorder + `riotduck replay`** for offline detection
   tuning against a real-spectrum corpus, plus `--plot` for a
   time×frequency PSD heatmap with detection markers.
@@ -308,13 +315,18 @@ setup before you have a test transmitter.
             └─────────┬─────────┘   │             │
                       │             │             │
    detection.appearance              │             │
+   internal.appearance_raw           │             │
    ↓ capture.result                  │             │
    ┌──────────────────────┐   ┌──────▼─────────┐   │
    │  FingerprintAgent    │   │  AnalysisAgent │   │
    │ 1. rtl_433 (file)    │   │ ─ classifier   │   │
    │ 2. URH on miss       │   │ ─ library      │   │
    │  → identification    │   │   lookup       │   │
-   └──────────┬───────────┘   │ ─ candidates   │   │
+   └──────────┬───────────┘   │ ─ candidate    │   │
+              │                │   tracker      │   │
+              │                │   (raw count   │   │
+              │                │   upstream of  │   │
+              │                │   dedup)       │   │
               │                └────────┬───────┘   │
               │   identification (rtl_433 / urh)    │
               │             analysis.report         │
@@ -495,7 +507,7 @@ Notable flags:
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                             # full test suite (~6 s, 241 tests)
+pytest -q                             # full test suite (~7 s, 246 tests)
 pytest tests/test_dedup.py -v         # specific module
 ruff check src/                       # lint
 ```
@@ -542,10 +554,13 @@ src/riotduck/
     base.py            async Agent lifecycle
     scanner_agent.py   one per scanning SDR; per-device single-thread
                        executor for libusb safety; baseline restore/persist;
-                       sweep recorder; inject_synthetic_detection
+                       sweep recorder; inject_synthetic_detection;
+                       publishes internal.appearance_raw per burst
     fingerprint_agent.py   rtl_433, then URH on miss
-    analysis_agent.py  runs when both miss; library lookup + candidate
-                       tracker
+    analysis_agent.py  runs when both miss; library lookup; subscribes to
+                       identification (record_features) AND
+                       internal.appearance_raw (observe_raw); candidate
+                       tracker promotes on combined count
   notify/
     base.py            stdout / jsonl / webhook
     sqlite.py          SQLite event store + retention sweeper
@@ -568,7 +583,7 @@ config/
 docs/                  GitHub Pages site (riotduck.io)
 etc/udev/rules.d/
   99-riotduck.rules    Linux device permissions
-tests/                 241 unit tests, no hardware required
+tests/                 246 unit tests, no hardware required
 ```
 
 ---
