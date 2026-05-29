@@ -81,7 +81,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **241 unit tests**, all passing, no hardware required (the URH
+- **246 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -1024,6 +1024,34 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   on macOS process exit. Happens AFTER the session releases — all
   useful work is complete by then — and is an upstream
   libusb/pyrtlsdr threading interaction, not a riotduck regression.
+
+### Auto-curation upstream of dedup (v0.1.12)
+
+Discovered during the first multi-press live-hardware validation
+(two RTL-SDRs + a real 433.92 MHz transmitter): cross-agent dedup
+folds N button presses into one detection id, the AnalysisAgent's
+`_seen` set then suppresses re-analysis of that id, and the
+candidate tracker consequently saw only 1 observation no matter
+how many times the user pressed. `library_candidates.yaml` never
+materialized.
+
+Fix: ScannerAgent now publishes `Topics.INTERNAL_APPEARANCE_RAW`
+once per dedup-passing appearance (including re-emergences after
+a disappearance), and the AnalysisAgent subscribes to it in
+parallel with `identification`. The CandidateTracker grew a split
+API: `record_features()` caches modulation / bw / sps (called
+once per analyzer run); `observe_raw()` bumps a center-clustered
+raw counter (called on every per-burst event). Promotion now
+checks `max(bucket.count, raw_count_for_cluster) >=
+min_observations`, so one features pass plus N-1 raw observations
+is sufficient — matching the live "press 3 times" case. The
+candidate YAML's notes line shows both counts so the operator
+sees the cross-agent-dedup picture explicitly.
+
+Verified live: a third press triggered
+`auto-curated candidate 'unknown-433p921M-ook-5845hz'` with
+OOK, 2.2 kHz BW, 5845 Hz symbol rate filled in from the
+analyzer's pass on the first press.
 
 ### libusb threading on macOS (v0.1.11.1)
 

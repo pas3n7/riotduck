@@ -167,7 +167,7 @@ import numpy as np
 from riotduck.agents.analysis_agent import AnalysisAgent
 from riotduck.analysis.classifier import AnalysisResult
 from riotduck.bus import EventBus
-from riotduck.events import Identification, Topics
+from riotduck.events import Detection, Identification, Topics
 
 
 def _miss_ident(detection_id: str, cap_path: str, ts: float = 0.0) -> Identification:
@@ -206,16 +206,171 @@ async def test_analysis_agent_drives_candidate_tracker(tmp_path: Path):
     bus = EventBus()
     agent = AnalysisAgent(bus=bus, candidate_tracker=tracker)
     agent_task = asyncio.create_task(agent.run())
+
+    def _det_for(i: int) -> "Detection":
+        return Detection.new(
+            type="appearance", ts=float(i), range_name="ism_433",
+            device_serial="dev", center_hz=433.92e6, bw_hz=2000.0,
+            power_dbfs=-40.0, snr_db=30.0, bins=[0],
+            first_seen_ts=float(i), last_seen_ts=float(i),
+        )
+
     try:
         await asyncio.sleep(0)
         with patch("riotduck.agents.analysis_agent._load_and_analyze",
                    return_value=fake_result):
             for i in range(3):
+                # The scanner publishes BOTH topics per real press —
+                # raw-publish before dedup, then Identification after
+                # the FingerprintAgent ran rtl_433+URH.
+                await bus.publish(Topics.INTERNAL_APPEARANCE_RAW, _det_for(i))
                 await bus.publish(
                     Topics.IDENTIFICATION,
                     _miss_ident(f"det_{i:03d}", str(cap_path), ts=float(i)),
                 )
                 await asyncio.sleep(0.02)
+    finally:
+        agent_task.cancel()
+        try:
+            await agent_task
+        except asyncio.CancelledError:
+            pass
+
+    assert cand_path.exists()
+    lib = Library.load(cand_path)
+    assert len(lib) == 1
+    assert lib.entries[0].match.modulation == "OOK"
+
+
+# ---------- raw-observation path (the cross-agent-dedup case) ----------
+
+def test_observe_raw_without_features_does_not_promote(tmp_path: Path):
+    """Raw observations alone shouldn't write a candidate — we need
+    modulation/bandwidth/sps from the analyzer first."""
+    path = tmp_path / "candidates.yaml"
+    tracker = CandidateTracker(candidate_path=path, min_observations=3)
+    for _ in range(5):
+        promoted = tracker.observe_raw(center_hz=433.92e6, ts=time.time())
+        assert promoted is None
+    assert not path.exists()
+
+
+def test_one_features_obs_plus_raw_obs_promotes(tmp_path: Path):
+    """The cross-agent-dedup case: analyzer runs once on a folded
+    detection id, then subsequent presses arrive as raw appearances.
+    The combined count should cross the threshold on press 3."""
+    path = tmp_path / "candidates.yaml"
+    tracker = CandidateTracker(candidate_path=path, min_observations=3)
+    # Press 1: raw publish first, then analyzer caches features.
+    # In the real flow ScannerAgent publishes INTERNAL_APPEARANCE_RAW
+    # before the FingerprintAgent runs rtl_433+URH; AnalysisAgent calls
+    # record_features after.
+    tracker.observe_raw(center_hz=433.92e6, ts=0.0)
+    tracker.record_features(
+        center_hz=433.92e6, modulation="OOK",
+        bw_3db_hz=2000.0, symbol_rate_hz=5900.0, ts=0.0,
+    )
+    assert not path.exists()
+    # Press 2: raw only — analyzer skipped by AnalysisAgent's _seen gate.
+    p = tracker.observe_raw(center_hz=433.92e6, ts=1.0)
+    assert p is None
+    assert not path.exists()
+    # Press 3: raw only — should now cross threshold and promote.
+    p = tracker.observe_raw(center_hz=433.92e6, ts=2.0)
+    assert p is not None
+    assert path.exists()
+    lib = Library.load(path)
+    assert len(lib) == 1
+    assert lib.entries[0].match.modulation == "OOK"
+
+
+def test_observe_raw_clusters_by_center_tolerance(tmp_path: Path):
+    """Raw observations within `center_bucket_hz` of each other count
+    toward the same cluster, matching the analyzer's bucket."""
+    path = tmp_path / "candidates.yaml"
+    tracker = CandidateTracker(
+        candidate_path=path, min_observations=3, center_bucket_hz=50_000.0,
+    )
+    tracker.observe_raw(center_hz=433.92e6, ts=0.0)
+    tracker.record_features(
+        center_hz=433.92e6, modulation="OOK",
+        bw_3db_hz=2000.0, symbol_rate_hz=5900.0, ts=0.0,
+    )
+    # Subsequent presses drift by ±10 kHz — same 50 kHz cluster.
+    tracker.observe_raw(center_hz=433.915e6, ts=1.0)
+    p = tracker.observe_raw(center_hz=433.925e6, ts=2.0)
+    assert p is not None
+    assert Library.load(path).get(p) is not None
+
+
+def test_observe_raw_doesnt_re_promote(tmp_path: Path):
+    """Once a bucket has been promoted, further raw observations
+    should not re-emit."""
+    path = tmp_path / "candidates.yaml"
+    tracker = CandidateTracker(candidate_path=path, min_observations=2)
+    tracker.observe_raw(center_hz=433.92e6, ts=0.0)
+    tracker.record_features(
+        center_hz=433.92e6, modulation="OOK",
+        bw_3db_hz=2000.0, symbol_rate_hz=5900.0, ts=0.0,
+    )
+    first = tracker.observe_raw(center_hz=433.92e6, ts=1.0)
+    assert first is not None
+    # Now spam raw — no further promotions.
+    for _ in range(10):
+        assert tracker.observe_raw(center_hz=433.92e6, ts=2.0) is None
+    assert len(Library.load(path)) == 1
+
+
+@pytest.mark.asyncio
+async def test_analysis_agent_promotes_via_raw_publish(tmp_path: Path):
+    """End-to-end: ONE Identification miss (analyzer runs once) plus
+    THREE INTERNAL_APPEARANCE_RAW events should promote, matching the
+    live multi-SDR cross-agent-dedup behavior."""
+    cap_path = tmp_path / "x.cf32"
+    np.zeros(2048, dtype=np.complex64).tofile(str(cap_path))
+
+    cand_path = tmp_path / "candidates.yaml"
+    tracker = CandidateTracker(candidate_path=cand_path, min_observations=3)
+
+    from riotduck.analysis.classifier import AnalysisResult
+    fake_result = AnalysisResult(
+        samp_rate=1e6, duration_s=0.05,
+        modulation="OOK", modulation_confidence=0.9,
+        bw_3db_hz=2000.0, bw_6db_hz=3000.0, bw_20db_hz=8000.0,
+        symbol_rate_hz=5900.0, freq_offset_hz=0.0,
+    )
+
+    bus = EventBus()
+    agent = AnalysisAgent(bus=bus, candidate_tracker=tracker)
+    agent_task = asyncio.create_task(agent.run())
+    try:
+        await asyncio.sleep(0)
+        # Press 1: rtl_433 miss publishes Identification + the
+        # scanner publishes INTERNAL_APPEARANCE_RAW.
+        det_id = "5fb2485e1fca4f539d2dba44accece62"
+        det = Detection.new(
+            type="appearance", ts=0.0, range_name="ism_433",
+            device_serial="dev", center_hz=433.92e6, bw_hz=2000.0,
+            power_dbfs=-40.0, snr_db=30.0, bins=[0],
+            first_seen_ts=0.0, last_seen_ts=0.0,
+        )
+        det.id = det_id      # pin id to mimic cross-agent dedup folding
+        with patch("riotduck.agents.analysis_agent._load_and_analyze",
+                   return_value=fake_result):
+            await bus.publish(Topics.INTERNAL_APPEARANCE_RAW, det)
+            await bus.publish(
+                Topics.IDENTIFICATION, _miss_ident(det_id, str(cap_path), ts=0.0)
+            )
+            await asyncio.sleep(0.05)
+
+            # Press 2: same id → AnalysisAgent's _seen gate skips the
+            # analyzer, but the raw publish still bumps the count.
+            await bus.publish(Topics.INTERNAL_APPEARANCE_RAW, det)
+            await asyncio.sleep(0.02)
+
+            # Press 3: should cross the threshold.
+            await bus.publish(Topics.INTERNAL_APPEARANCE_RAW, det)
+            await asyncio.sleep(0.05)
     finally:
         agent_task.cancel()
         try:

@@ -121,6 +121,14 @@ class Topics:
     DETECTION = "detection"
     DETECTION_APPEARANCE = "detection.appearance"
     DETECTION_DISAPPEARANCE = "detection.disappearance"
+    # Per-burst appearance signal, fired once for each dedup-passing
+    # detection (including re-emergences after a disappearance). The
+    # auto-curation CandidateTracker counts via this so a chatty
+    # transmitter is recognized after N physical button presses,
+    # independent of the once-per-event-id analyzer gate. Lives outside
+    # the `detection.*` prefix on purpose so notification sinks that
+    # subscribe via `detection.*` glob don't accidentally pick it up.
+    INTERNAL_APPEARANCE_RAW = "internal.appearance_raw"
     CAPTURE_REQUEST = "capture.request"
     CAPTURE_RESULT = "capture.result"
     JOB_FINGERPRINT = "job.fingerprint"

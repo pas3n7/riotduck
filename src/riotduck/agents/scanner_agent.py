@@ -301,6 +301,13 @@ class ScannerAgent(Agent):
             )
             await self.bus.publish(topic, to_publish)
             await self.bus.publish(Topics.DETECTION, to_publish)
+            # Per-burst signal for the auto-curation tracker. Fires
+            # once per dedup-passing appearance (including re-emergences
+            # after a disappearance), so a transmitter pressed N times
+            # produces N observations even though the analyzer only
+            # runs once per detection id.
+            if to_publish.type == "appearance":
+                await self.bus.publish(Topics.INTERNAL_APPEARANCE_RAW, to_publish)
 
     async def _capture_inline(self, session, detection: Detection) -> None:
         rng = self._range_by_name.get(detection.range_name)

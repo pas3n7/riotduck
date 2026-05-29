@@ -23,7 +23,7 @@ from loguru import logger
 from riotduck.agents.base import Agent
 from riotduck.analysis.classifier import analyze
 from riotduck.bus import EventBus
-from riotduck.events import AnalysisReport, Identification, Topics
+from riotduck.events import AnalysisReport, Detection, Identification, Topics
 from riotduck.library import CandidateTracker, Library, suggest_yaml
 from riotduck.storage.files import read_iq_cf32
 
@@ -45,24 +45,53 @@ class AnalysisAgent(Agent):
         self._candidate_tracker = candidate_tracker
 
     async def run(self) -> None:
-        async with self.bus.subscribe(Topics.IDENTIFICATION) as sub:
-            while not self.should_stop():
-                try:
-                    topic, payload = await sub.queue.get()
-                except asyncio.CancelledError:
-                    return
-                if not isinstance(payload, Identification):
-                    continue
-                # Only trigger on misses (sentinel events).
-                if payload.device_class is not None or payload.confidence > 0:
-                    continue
-                if payload.detection_id in self._seen:
-                    continue
-                self._seen.add(payload.detection_id)
-                try:
-                    await self._handle(payload)
-                except Exception as e:
-                    logger.exception("analysis handler failed: {}", e)
+        async with self.bus.subscribe(Topics.IDENTIFICATION) as id_sub, \
+                   self.bus.subscribe(Topics.INTERNAL_APPEARANCE_RAW) as raw_sub:
+
+            async def _drain_ident() -> None:
+                while True:
+                    topic, payload = await id_sub.queue.get()
+                    if not isinstance(payload, Identification):
+                        continue
+                    # Only trigger on misses (sentinel events).
+                    if payload.device_class is not None or payload.confidence > 0:
+                        continue
+                    if payload.detection_id in self._seen:
+                        continue
+                    self._seen.add(payload.detection_id)
+                    try:
+                        await self._handle(payload)
+                    except Exception as e:
+                        logger.exception("analysis handler failed: {}", e)
+
+            async def _drain_raw() -> None:
+                while True:
+                    topic, payload = await raw_sub.queue.get()
+                    if not isinstance(payload, Detection):
+                        continue
+                    if self._candidate_tracker is None:
+                        continue
+                    try:
+                        promoted = self._candidate_tracker.observe_raw(
+                            center_hz=payload.center_hz, ts=payload.ts,
+                        )
+                        if promoted:
+                            logger.info(
+                                "analysis: auto-curated candidate {!r} via raw"
+                                " appearance count → {}",
+                                promoted, self._candidate_tracker.candidate_path,
+                            )
+                    except Exception as e:
+                        logger.exception("candidate observe_raw failed: {}", e)
+
+            tasks = [asyncio.create_task(t()) for t in (_drain_ident, _drain_raw)]
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                for t in tasks:
+                    t.cancel()
 
     async def _handle(self, ident: Identification) -> None:
         cap_meta = (ident.decoded or {}).get("_capture") if isinstance(ident.decoded, dict) else None
@@ -108,24 +137,16 @@ class AnalysisAgent(Agent):
                 "no library match — candidate entry:\n" + yaml_snippet
             )
             if self._candidate_tracker is not None:
-                promoted_id = self._candidate_tracker.observe(
+                # Features only — the raw count was already bumped by
+                # the INTERNAL_APPEARANCE_RAW handler for this press.
+                # Using `observe` here would double-count the first press.
+                self._candidate_tracker.record_features(
                     center_hz=absolute_center_hz,
                     modulation=result.modulation,
                     bw_3db_hz=result.bw_3db_hz,
                     symbol_rate_hz=result.symbol_rate_hz,
                     ts=ident.ts,
                 )
-                if promoted_id:
-                    notes_extra.append(
-                        f"auto-curated: promoted to candidate "
-                        f"{promoted_id!r} after "
-                        f"{self._candidate_tracker.min_observations} "
-                        f"observations"
-                    )
-                    logger.info(
-                        "analysis: auto-curated candidate {!r} → {}",
-                        promoted_id, self._candidate_tracker.candidate_path,
-                    )
 
         report_kwargs = result.as_report_kwargs()
         if notes_extra:

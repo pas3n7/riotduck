@@ -291,23 +291,38 @@ class _CandidateState:
 class CandidateTracker:
     """Promote repeatedly-observed unknown signals to library candidates.
 
-    The analyzer fires on every rtl_433/URH miss. With a real
-    transmitter that's not in the library yet, the same signal will
-    trigger the analyzer many times. After `min_observations` of the
-    same (center_bucket, modulation, sps_bucket), we write a
-    candidate entry to disk so the operator has a one-step import path.
+    Two complementary count paths:
+
+    1. `observe(center, mod, bw, sps, ts)` — full observation, called
+       from the AnalysisAgent once per detection id (gated by its
+       _seen set so the classifier isn't re-run for dedup-folded
+       re-observations). Bumps the (center, mod, sps) feature bucket's
+       count and caches features used for the candidate YAML.
+    2. `observe_raw(center, ts)` — count-only, called for every
+       per-burst INTERNAL_APPEARANCE_RAW event. Cross-agent dedup is
+       handled upstream (the runner's shared EventTracker), so each
+       physical button press produces exactly one raw observation
+       even when multiple SDRs saw the burst.
+
+    Promotion threshold uses `max(bucket.count, raw_count_for_cluster)`,
+    so a single AnalysisAgent run (one features observation) plus N-1
+    subsequent raw observations is enough to promote — which is the
+    multi-press case the cross-agent dedup creates.
 
     Buckets:
-      center: round to nearest `center_bucket_hz` (default 50 kHz —
-          matches the library's default center tolerance).
+      center: nearest-neighbor within `center_bucket_hz` (default 50 kHz
+          — matches the library's default center tolerance).
       modulation: exact match (case-insensitive).
       sps: relative bucket of `±sps_bucket_pct` — symbol-rate
           estimates jitter at ~5% even for clean signals.
 
+    Raw counts live in a parallel `_raw_centers` map keyed only by
+    center cluster — the analyzer's modulation/sps don't exist yet at
+    raw-observation time, so the raw counter ignores them.
+
     State is in-memory; the durable artifact is `candidate_path`. A
     restart resets counts but already-promoted entries on disk are not
-    re-emitted (the writer appends a marker comment per bucket and
-    refuses to add duplicate ids).
+    re-emitted (we pre-populate `_promoted_ids` from disk).
     """
 
     def __init__(
@@ -322,6 +337,11 @@ class CandidateTracker:
         self.center_bucket_hz = center_bucket_hz
         self.sps_bucket_pct = sps_bucket_pct
         self._state: dict[tuple, _CandidateState] = {}
+        # Raw observation counters keyed by (rounded center bucket id,
+        # id(self)). Parallel to _state but features-agnostic so a
+        # burst the analyzer hasn't classified yet can still accumulate.
+        self._raw_counts: dict[tuple, int] = {}
+        self._raw_centers: dict[tuple, float] = {}     # cluster id -> running mean
         self._promoted_ids: set[str] = self._load_existing_ids()
 
     def _load_existing_ids(self) -> set[str]:
@@ -375,13 +395,27 @@ class CandidateTracker:
         sps_round = round(symbol_rate_hz) if symbol_rate_hz else None
         return (c_round, mod, sps_round, id(self))
 
-    def observe(
+    def _raw_cluster_key(self, center_hz: float) -> tuple:
+        """Nearest-neighbor center-only key for the raw count map."""
+        for key, existing in self._raw_centers.items():
+            if abs(center_hz - existing) <= self.center_bucket_hz:
+                return key
+        return (round(center_hz / self.center_bucket_hz), id(self))
+
+    def _raw_count_for(self, center_hz: float) -> int:
+        return self._raw_counts.get(self._raw_cluster_key(center_hz), 0)
+
+    def record_features(
         self, *, center_hz: float, modulation: str | None,
         bw_3db_hz: float | None, symbol_rate_hz: float | None,
         ts: float,
-    ) -> str | None:
-        """Record an observation. Returns the promoted entry id if this
-        observation tipped a bucket over the threshold; else None."""
+    ) -> None:
+        """Cache analyzer features for a (center, mod, sps) bucket
+        without bumping the raw count. Called from the AnalysisAgent's
+        identification handler — the raw count is bumped separately
+        by the INTERNAL_APPEARANCE_RAW handler, so the analyzer must
+        not double-count the same physical press.
+        """
         key = self._find_or_create_bucket(center_hz, modulation, symbol_rate_hz)
         st = self._state.setdefault(key, _CandidateState())
         st.count += 1
@@ -396,9 +430,52 @@ class CandidateTracker:
             st.sum_symbol_rate_hz += symbol_rate_hz
             st.n_symbol_rate += 1
         st.modulation = modulation
-        if st.promoted or st.count < self.min_observations:
-            return None
-        return self._promote(st)
+
+    def observe_raw(self, *, center_hz: float, ts: float) -> str | None:
+        """Count a per-burst observation without modulation features.
+
+        Returns a promoted entry id if this observation tipped an
+        existing (features-known) bucket over `min_observations`; else
+        None. The bucket needs cached features before a raw-only count
+        can trigger promotion — we won't write a candidate YAML with
+        empty modulation/bandwidth.
+        """
+        key = self._raw_cluster_key(center_hz)
+        prev_count = self._raw_counts.get(key, 0)
+        prev_mean = self._raw_centers.get(key, center_hz)
+        new_count = prev_count + 1
+        self._raw_counts[key] = new_count
+        self._raw_centers[key] = (prev_mean * prev_count + center_hz) / new_count
+        for st in self._state.values():
+            if st.promoted or st.count == 0:
+                continue
+            if not (st.modulation or st.n_bw_3db or st.n_symbol_rate):
+                continue
+            if abs(st.mean_center_hz - self._raw_centers[key]) > self.center_bucket_hz:
+                continue
+            if max(st.count, new_count) >= self.min_observations:
+                return self._promote(st)
+        return None
+
+    def observe(
+        self, *, center_hz: float, modulation: str | None,
+        bw_3db_hz: float | None, symbol_rate_hz: float | None,
+        ts: float,
+    ) -> str | None:
+        """Record a full observation: both raw count + features.
+
+        Convenience for callers that have both at once. Internally
+        this is `record_features()` followed by `observe_raw()`, which
+        is what the AnalysisAgent's analyzer-and-raw paths would do
+        together if a single press triggered both. Bumps the raw
+        counter so a sequence of pure-observe calls reaches the
+        threshold the same way a mix of observe + observe_raw would.
+        """
+        self.record_features(
+            center_hz=center_hz, modulation=modulation,
+            bw_3db_hz=bw_3db_hz, symbol_rate_hz=symbol_rate_hz, ts=ts,
+        )
+        return self.observe_raw(center_hz=center_hz, ts=ts)
 
     def _promote(self, st: _CandidateState) -> str | None:
         """Append the candidate to disk. Returns the entry id, or None
@@ -433,13 +510,18 @@ class CandidateTracker:
         first_iso = datetime.fromtimestamp(
             st.first_seen_ts, tz=timezone.utc
         ).isoformat(timespec="seconds")
+        last_iso = datetime.fromtimestamp(
+            st.last_seen_ts, tz=timezone.utc
+        ).isoformat(timespec="seconds")
+        raw_count = self._raw_count_for(st.mean_center_hz)
+        effective = max(st.count, raw_count)
         entry = LibraryEntry(
             id=entry_id,
             name="",
             notes=(
-                f"auto-curated after {st.count} observations between "
-                f"{first_iso} and "
-                f"{datetime.fromtimestamp(st.last_seen_ts, tz=timezone.utc).isoformat(timespec='seconds')}"
+                f"auto-curated after {effective} appearance(s) "
+                f"({st.count} with analyzer features, {raw_count} raw) "
+                f"between {first_iso} and {last_iso}"
             ),
             tags=["auto-curated"],
             match=LibraryMatch(**match_kwargs),
