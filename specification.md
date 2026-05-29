@@ -81,7 +81,7 @@ What works today:
   and on shutdown, then reloads on startup if a snapshot exists and
   is younger than `baseline_max_age_s` (default 24 h). Restarts skip
   warmup when a fresh snapshot is available.
-- **246 unit tests**, all passing, no hardware required (the URH
+- **253 unit tests**, all passing, no hardware required (the URH
   end-to-end test self-skips when URH isn't reachable).
 
 What's deferred:
@@ -1024,6 +1024,43 @@ take `--fake N` / `--fake-profile <yaml>` for the synthetic backend.
   on macOS process exit. Happens AFTER the session releases — all
   useful work is complete by then — and is an upstream
   libusb/pyrtlsdr threading interaction, not a riotduck regression.
+
+### Orchestrator + CaptureAgent split (v0.1.13)
+
+The Phase-4 "multi-SDR orchestration" item lands as a minimum-viable
+two-agent pair on the bus:
+
+- **`Orchestrator`** subscribes to `detection.appearance`. When the
+  detection arrives *with* `iq_path` set (ScannerAgent's buffered
+  fast path produced it), the orchestrator does nothing. When the
+  iq_path is None (rare — the burst started after the sweep buffer
+  it would have lived in was overwritten), the orchestrator
+  publishes a `CaptureRequest` with `device_hint=None`. Dedupes by
+  detection id so re-emergences after a disappearance don't route
+  twice.
+- **`CaptureAgent`** subscribes to `capture.request`. Owns a
+  dedicated SDR session for the duration of its life, listens for
+  CaptureRequests, performs retune+read on its own libusb worker
+  thread, publishes `CaptureResult`. Honors `device_hint` so an
+  operator can pin a request to a specific dongle.
+
+Runner wiring:
+
+- `role: analyze` device → `CaptureAgent` (no scanner)
+- `role: scan` or `role: auto` → `ScannerAgent` (current behavior)
+- When at least one `analyze`-role device exists, the runner
+  spawns one `Orchestrator` and sets `disable_retune_fallback=True`
+  on every `ScannerAgent`. Scanners then publish their detections
+  with `iq_path=None` whenever the buffered fast path missed,
+  letting the Orchestrator + CaptureAgent pair handle the retune
+  on a different physical device — without ever pausing a sweep.
+
+The buffered-capture fast path stays inside `ScannerAgent` (those
+samples only exist on the device that produced the sweep, so
+routing them elsewhere makes no sense). Phase-4 follow-ups:
+dynamic role reassignment for `auto` devices currently busy
+sweeping; band-affinity routing across multiple CaptureAgents;
+backpressure / priority for concurrent detections.
 
 ### Auto-curation upstream of dedup (v0.1.12)
 

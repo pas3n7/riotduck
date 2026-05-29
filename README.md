@@ -26,7 +26,7 @@ See [`specification.md`](specification.md) for the full design.
 
 ## Status
 
-**v0.1.12** — Phases 1, 2, the start of Phase 4, and the user
+**v0.1.13** — Phases 1, 2, the start of Phase 4, and the user
 fingerprint library are in. Validated end-to-end on real RTL-SDR
 hardware including a **two-RTL-SDR concurrent** scan against a live
 433.92 MHz transmitter: cross-agent dedup folds matching detections
@@ -34,7 +34,11 @@ across both dongles into one event, the four-stage identification
 pipeline runs, URH recovers the bit/hex stream rtl_433 can't decode,
 and the auto-curation tracker promotes the signal to a candidate
 library entry after the operator presses the button a few times.
-**246 unit tests**, all passing, no hardware required.
+v0.1.13 adds the **Orchestrator + CaptureAgent split**: a device
+tagged `role: analyze` runs a dedicated capture agent, and the
+Orchestrator routes capture jobs whenever a ScannerAgent's buffered
+fast path misses — so no scanner has to pause its sweep.
+**253 unit tests**, all passing, no hardware required.
 
 What works today:
 
@@ -507,7 +511,7 @@ Notable flags:
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                             # full test suite (~7 s, 246 tests)
+pytest -q                             # full test suite (~7 s, 253 tests)
 pytest tests/test_dedup.py -v         # specific module
 ruff check src/                       # lint
 ```
@@ -583,7 +587,7 @@ config/
 docs/                  GitHub Pages site (riotduck.io)
 etc/udev/rules.d/
   99-riotduck.rules    Linux device permissions
-tests/                 246 unit tests, no hardware required
+tests/                 253 unit tests, no hardware required
 ```
 
 ---

@@ -56,6 +56,7 @@ class ScannerAgent(Agent):
         capture_enabled: bool = True,
         storage_cfg: StorageConfig | None = None,
         event_tracker: EventTracker | None = None,
+        disable_retune_fallback: bool = False,
     ) -> None:
         super().__init__(bus)
         self.name = f"scanner[{device_serial}]"
@@ -66,6 +67,13 @@ class ScannerAgent(Agent):
         self.orch_cfg = orch_cfg or OrchestratorConfig()
         self.captures_dir = captures_dir
         self.capture_enabled = capture_enabled
+        # When the runner has spawned a dedicated Orchestrator +
+        # CaptureAgent pair, this scanner skips its retune-capture
+        # fallback. The buffered-sweep fast path still runs locally —
+        # those samples only exist on this device and are the cheapest
+        # capture available — but a fast-path miss is now the
+        # Orchestrator's problem to route to a free SDR.
+        self.disable_retune_fallback = disable_retune_fallback
         self.storage_cfg = storage_cfg or StorageConfig()
         self._engines: dict[str, BaselineEngine] = {
             r.name: BaselineEngine(range_cfg=r, detect_cfg=detect_cfg) for r in ranges
@@ -333,6 +341,18 @@ class ScannerAgent(Agent):
         # Fallback: retune + re-read. Loses the burst on short
         # transmissions but is correct for steady emitters. Goes
         # through the device thread (touches libusb).
+        #
+        # When a dedicated CaptureAgent is wired in, this fallback is
+        # disabled — instead, the Orchestrator publishes a
+        # CaptureRequest that a CaptureAgent on another SDR services.
+        # The detection is published with iq_path=None and the
+        # FingerprintAgent waits for the CaptureResult on the bus.
+        if self.disable_retune_fallback:
+            logger.debug(
+                "{}: buffered capture missed for {}; deferring to Orchestrator",
+                self.name, detection.id[:8],
+            )
+            return
         samp_rate = choose_capture_samp_rate(
             detection,
             rng.samp_rate,

@@ -19,7 +19,9 @@ from contextlib import suppress
 from loguru import logger
 
 from riotduck.agents.analysis_agent import AnalysisAgent
+from riotduck.agents.capture_agent import CaptureAgent
 from riotduck.agents.fingerprint_agent import FingerprintAgent
+from riotduck.agents.orchestrator import Orchestrator
 from riotduck.agents.scanner_agent import ScannerAgent
 from riotduck.library import CandidateTracker, Library
 from riotduck.bus import EventBus
@@ -61,15 +63,24 @@ async def run_scan(
         logger.error("no ranges configured; nothing to scan")
         return
 
-    # Pick devices for scanning.
-    scan_devices = [r for r in manager.list() if r.role in ("scan", "auto")]
-    if not scan_devices:
-        logger.warning("no scan-role devices; using all discovered devices")
-        scan_devices = manager.list()
+    # Partition devices by role.
+    all_devices = manager.list()
+    analyze_devices = [r for r in all_devices if r.role == "analyze"]
+    scan_devices = [r for r in all_devices if r.role in ("scan", "auto")]
+    if not scan_devices and not analyze_devices:
+        logger.warning("no role-tagged devices; using all discovered as scan")
+        scan_devices = all_devices
+    elif not scan_devices:
+        logger.warning("no scan/auto devices; running capture-only mode")
 
     capture_enabled = (
         config.identification.rtl_433.enabled or config.identification.urh.enabled
     )
+
+    # When a dedicated CaptureAgent is running, ScannerAgents skip
+    # their inline retune-capture fallback and defer to the
+    # Orchestrator instead.
+    has_capture_agents = bool(analyze_devices)
 
     # One EventTracker shared across all ScannerAgents so two SDRs
     # sweeping the same range fold matching detections into one event.
@@ -87,6 +98,7 @@ async def run_scan(
             orch_cfg=config.orchestrator,
             captures_dir=config.storage.captures_dir,
             capture_enabled=capture_enabled,
+            disable_retune_fallback=has_capture_agents,
             storage_cfg=config.storage,
             event_tracker=shared_tracker,
         )
@@ -122,6 +134,25 @@ async def run_scan(
             candidate_tracker=candidate_tracker,
         )
 
+    capture_agents: list[CaptureAgent] = [
+        CaptureAgent(
+            bus=bus,
+            manager=manager,
+            device_serial=rec.info.serial,
+            ranges=ranges,
+            orch_cfg=config.orchestrator,
+            captures_dir=config.storage.captures_dir,
+        )
+        for rec in analyze_devices
+    ]
+    orchestrator: Orchestrator | None = None
+    if capture_agents:
+        orchestrator = Orchestrator(bus=bus, orch_cfg=config.orchestrator)
+        logger.info(
+            "orchestrator: routing captures to {} analyze device(s)",
+            len(capture_agents),
+        )
+
     sinks = build_sinks(config.notify)
     # Apply storage-derived runtime knobs the NotifySink schema doesn't
     # carry (retention lives under storage.retain_events_days).
@@ -131,6 +162,11 @@ async def run_scan(
     sink_tasks = [asyncio.create_task(s.run(bus), name=f"sink:{s.name}") for s in sinks]
 
     agents: list = list(scanner_agents)
+    # Start CaptureAgents BEFORE the Orchestrator so they're already
+    # listening on capture.request when the first detection fires.
+    agents.extend(capture_agents)
+    if orchestrator is not None:
+        agents.append(orchestrator)
     if fingerprint_agent is not None:
         agents.append(fingerprint_agent)
     if analysis_agent is not None:
