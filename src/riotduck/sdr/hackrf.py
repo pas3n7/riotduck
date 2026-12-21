@@ -87,7 +87,10 @@ class HackRFBackend(SDRBackend):
         out: list[DeviceInfo] = []
         if not _HAS_SOAPY:
             return out
-        for entry in SoapySDR.Device.enumerate({"driver": "hackrf"}):
+        for raw in SoapySDR.Device.enumerate({"driver": "hackrf"}):
+            # Some SoapySDR bindings return SoapySDRKwargs entries
+            # without .get(); normalise to a plain dict first.
+            entry = dict(raw)
             serial = entry.get("serial") or entry.get("label", "")
             label = entry.get("label", "")
             out.append(
