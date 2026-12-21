@@ -1,13 +1,14 @@
-"""SoapySDR backends must cope with Python bindings whose
-Device.enumerate() entries are SoapySDRKwargs objects without .get()
-(python3-soapysdr 0.8.1 on Debian 13 behaves this way).
+"""SoapySDR backends must cope with Python bindings that differ from
+the ones the code was written against. With python3-soapysdr 0.8.1
+(Debian 13), Device.enumerate() returns SoapySDRKwargs entries without
+.get(), and Device() rejects a plain dict with "make() no match".
 
-Hardware not required: SoapySDR.Device.enumerate is monkey-patched.
+Hardware not required: SoapySDR is monkey-patched.
 """
 from __future__ import annotations
 
 import importlib
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -53,3 +54,25 @@ def test_discover_handles_kwargs_without_get(module, backend, driver):
     assert infos[0].serial == "0000000000000001"
     assert infos[0].label == f"{driver} :: 0000000000000001"
     assert infos[0].extra["soapy_args"]["driver"] == driver
+
+
+@pytest.mark.parametrize(
+    ("module", "backend", "driver"),
+    [
+        ("riotduck.sdr.rtlsdr", "SoapyRTLBackend", "rtlsdr"),
+        ("riotduck.sdr.hackrf", "HackRFBackend", "hackrf"),
+    ],
+)
+def test_open_passes_soapysdr_kwargs(module, backend, driver):
+    mod = importlib.import_module(module)
+    seen = []
+
+    def _fake_device(args):
+        seen.append(args)
+        return MagicMock()
+
+    with patch.object(mod.SoapySDR, "Device", side_effect=_fake_device):
+        getattr(mod, backend)().open("0000000000000001")
+    assert len(seen) == 1
+    assert isinstance(seen[0], mod.SoapySDR.SoapySDRKwargs)
+    assert dict(seen[0]) == {"driver": driver, "serial": "0000000000000001"}

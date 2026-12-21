@@ -110,7 +110,10 @@ class SoapyRTLBackend(SDRBackend):
     def open(self, serial: str) -> SDRSession:
         if not _HAS_SOAPY:
             raise RuntimeError("SoapySDR not available")
-        dev = SoapySDR.Device({"driver": "rtlsdr", "serial": serial})
+        # Wrap the args in SoapySDRKwargs: some bindings fail to
+        # convert a plain dict and raise "make() no match".
+        args = SoapySDR.SoapySDRKwargs({"driver": "rtlsdr", "serial": serial})
+        dev = SoapySDR.Device(args)
         stream = dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
         dev.activateStream(stream)
         info = DeviceInfo(
