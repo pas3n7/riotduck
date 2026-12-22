@@ -19,6 +19,7 @@ from riotduck.events import (
     Topics,
 )
 from riotduck.notify.sqlite import (
+    SCHEMA_VERSION,
     SqliteSink,
     open_db,
     sweep_retention,
@@ -55,7 +56,7 @@ def test_open_db_creates_tables(tmp_path: Path):
         # WAL mode + user_version applied.
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert mode.lower() == "wal"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         conn.close()
 
@@ -172,21 +173,23 @@ async def test_sink_persists_identification_and_analysis(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_sink_dedupes_detection_id(tmp_path: Path):
-    """Re-publishing the same Detection row (e.g., disappearance after
-    appearance with same id) should upsert, not duplicate."""
+async def test_sink_keeps_appearance_when_event_disappears(tmp_path: Path):
+    """An event's disappearance shares the appearance's id; both rows
+    must survive, and the appearance keeps its power, SNR and capture."""
     db = tmp_path / "events.db"
     sink = SqliteSink(NotifySink(sink="sqlite", path=str(db)))
     bus = EventBus()
     task = asyncio.create_task(sink.run(bus))
     try:
         await asyncio.sleep(0)
-        det = _det()
+        det = _det(power_dbfs=-40.0, snr_db=25.0)
+        det.iq_path = "captures/x.cf32"
         await bus.publish(Topics.DETECTION_APPEARANCE, det)
         await asyncio.sleep(0.02)
-        det2 = _det()
-        det2.id = det.id      # same id, e.g., disappearance later
+        det2 = _det(power_dbfs=-79.0, snr_db=0.5)
+        det2.id = det.id      # the tracker reuses the event id
         det2.type = "disappearance"
+        det2.ts = det.ts + 30
         await bus.publish(Topics.DETECTION_DISAPPEARANCE, det2)
         await asyncio.sleep(0.05)
     finally:
@@ -197,10 +200,68 @@ async def test_sink_dedupes_detection_id(tmp_path: Path):
             pass
 
     conn = sqlite3.connect(str(db))
-    rows = list(conn.execute("SELECT type FROM detections"))
+    rows = list(conn.execute(
+        "SELECT id, type, power_dbfs, snr_db, iq_path FROM detections ORDER BY ts"
+    ))
     conn.close()
-    assert len(rows) == 1
-    assert rows[0][0] == "disappearance"
+    assert rows == [
+        (det.id, "appearance", -40.0, 25.0, "captures/x.cf32"),
+        (det.id, "disappearance", -79.0, 0.5, None),
+    ]
+
+
+def test_insert_detection_ignores_exact_repeat(tmp_path: Path):
+    from riotduck.notify.sqlite import _insert_detection
+    conn = open_db(tmp_path / "events.db")
+    try:
+        d = _det()
+        _insert_detection(conn, d)
+        _insert_detection(conn, d)
+        assert conn.execute("SELECT count(*) FROM detections").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_open_db_migrates_schema_1_detections(tmp_path: Path):
+    """A schema-1 table (id PRIMARY KEY) is re-keyed with its rows kept."""
+    db = tmp_path / "events.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("""
+        CREATE TABLE detections (
+            id TEXT PRIMARY KEY, type TEXT NOT NULL, ts REAL NOT NULL,
+            range_name TEXT NOT NULL, device_serial TEXT NOT NULL,
+            center_hz REAL NOT NULL, bw_hz REAL NOT NULL,
+            power_dbfs REAL NOT NULL, snr_db REAL NOT NULL,
+            first_seen_ts REAL NOT NULL, last_seen_ts REAL NOT NULL,
+            iq_path TEXT)""")
+    conn.execute("CREATE INDEX idx_detections_ts ON detections(ts)")
+    conn.execute(
+        "INSERT INTO detections VALUES "
+        "('e1','disappearance',2.0,'r','dev',433.9e6,8e3,-79.0,0.5,1.0,2.0,NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_db(db)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(detections)")]
+        assert cols[0] == "row_id"
+        rows = list(conn.execute("SELECT id, type, snr_db FROM detections"))
+        assert [tuple(r) for r in rows] == [("e1", "disappearance", 0.5)]
+        # The same event can now gain a second row.
+        from riotduck.notify.sqlite import _insert_detection
+        d = _det()
+        d.id, d.ts = "e1", 3.0
+        _insert_detection(conn, d)
+        assert conn.execute(
+            "SELECT count(*) FROM detections WHERE id='e1'").fetchone()[0] == 2
+        idx = {r[1] for r in conn.execute("PRAGMA index_list(detections)")}
+        assert {"idx_detections_ts", "idx_detections_id"} <= idx
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        conn.close()
+    # Opening again is a no-op.
+    open_db(db).close()
 
 
 # ---------- CLI: events list / show ----------
@@ -281,6 +342,25 @@ def test_events_show_by_prefix(tmp_path: Path):
     assert ids[0] in r.output
     assert "identifications" in r.output
     assert "analysis reports" in r.output
+
+
+def test_events_show_event_with_appearance_and_disappearance(tmp_path: Path):
+    from riotduck.notify.sqlite import _insert_detection
+    db = tmp_path / "events.db"
+    conn = open_db(db)
+    try:
+        d = _det(snr_db=25.0)
+        _insert_detection(conn, d)
+        gone = _det(snr_db=0.5)
+        gone.id, gone.type, gone.ts = d.id, "disappearance", d.ts + 30
+        _insert_detection(conn, gone)
+    finally:
+        conn.close()
+    r = _wide_runner().invoke(main, ["events", "show", d.id[:8], "--db", str(db)])
+    assert r.exit_code == 0, r.output
+    assert "ambiguous" not in r.output
+    assert "25.0 dB" in r.output          # the appearance's measurements
+    assert "history:" in r.output and "disappearance" in r.output
 
 
 def test_events_show_missing(tmp_path: Path):
