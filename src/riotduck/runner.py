@@ -8,12 +8,18 @@ In v1 the wiring policy is simple:
   partitioning lands in phase 4.)
 - Notification sinks subscribe to the bus.
 - Ctrl-C / SIGTERM triggers a clean shutdown.
+- If a ScannerAgent dies (its SDR was unplugged or stopped answering),
+  or a configured device that was missing at start shows up, the run
+  ends with a non-zero status so a service manager (systemd
+  `Restart=on-failure`) starts it again with the devices present now.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
+import threading
 from contextlib import suppress
 
 from loguru import logger
@@ -25,10 +31,52 @@ from riotduck.agents.orchestrator import Orchestrator
 from riotduck.agents.scanner_agent import ScannerAgent
 from riotduck.library import CandidateTracker, Library
 from riotduck.bus import EventBus
-from riotduck.config import Config, RangeConfig, RangeRef
+from riotduck.config import Config, DeviceConfig, RangeConfig, RangeRef
 from riotduck.dedup import EventTracker
 from riotduck.notify import build_sinks
 from riotduck.sdr.manager import DeviceManager
+
+
+# Exit statuses of `riotduck scan` (0 = clean shutdown on a signal).
+EXIT_NO_DEVICES = 3        # no SDR found at start
+EXIT_SCANNER_FAILED = 4    # a ScannerAgent died, usually a lost device
+EXIT_DEVICE_RETURNED = 5   # a configured device missing at start appeared
+
+# How often to look for configured devices that were missing at start.
+DEVICE_WATCH_INTERVAL_S = 60.0
+# After a scanner failure, the process exits by this deadline even if
+# cleanup hangs in a driver call on the dead device.
+FAILURE_EXIT_GRACE_S = 30.0
+
+
+def _missing_device_serials(
+    configured: list[DeviceConfig], present: set[str]
+) -> list[str]:
+    return [d.serial for d in configured if d.serial not in present]
+
+
+async def _wait_for_devices(
+    manager: DeviceManager, serials: list[str], interval_s: float
+) -> list[str]:
+    """Return the subset of `serials` once any of them can be enumerated."""
+    while True:
+        await asyncio.sleep(interval_s)
+        found = await asyncio.to_thread(manager.probe_serials)
+        back = [s for s in serials if s in found]
+        if back:
+            return back
+
+
+def _arm_exit_deadline(code: int, grace_s: float) -> threading.Timer:
+    """Hard-exit with `code` if a clean shutdown takes longer than grace_s."""
+    def _expire() -> None:
+        logger.error("shutdown did not finish in {:.0f}s; exiting", grace_s)
+        os._exit(code)
+
+    timer = threading.Timer(grace_s, _expire)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig]:
@@ -49,19 +97,20 @@ async def run_scan(
     inject_detection_hz: float | None = None,
     inject_after_s: float = 10.0,
     inject_range: str | None = None,
-) -> None:
+) -> int:
+    """Run until a signal (returns 0) or a device change (non-zero)."""
     bus = EventBus()
     manager = DeviceManager()
     records = manager.discover()
     if not records:
         logger.error("no SDR devices discovered; aborting")
-        return
+        return EXIT_NO_DEVICES
     manager.apply_device_configs(config.devices)
 
     ranges = _materialize_ranges(config.ranges)
     if not ranges:
         logger.error("no ranges configured; nothing to scan")
-        return
+        return 0
 
     # Partition devices by role.
     all_devices = manager.list()
@@ -211,9 +260,51 @@ async def run_scan(
         fingerprint_agent is not None,
         analysis_agent is not None,
     )
+    missing = _missing_device_serials(
+        config.devices, {r.info.serial for r in all_devices},
+    )
+    watch_task: asyncio.Task | None = None
+    if missing:
+        logger.warning(
+            "configured device(s) {} not found; checking every {:.0f}s",
+            missing, DEVICE_WATCH_INTERVAL_S,
+        )
+        watch_task = asyncio.create_task(
+            _wait_for_devices(manager, missing, DEVICE_WATCH_INTERVAL_S),
+            name="device-watch",
+        )
+
+    stop_task = asyncio.create_task(stop.wait(), name="stop")
+    waits: set[asyncio.Task] = {stop_task}
+    waits.update(a.task for a in scanner_agents if a.task is not None)
+    if watch_task is not None:
+        waits.add(watch_task)
+
+    exit_code = 0
     try:
-        await stop.wait()
+        done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        if stop_task in done:
+            pass
+        elif watch_task is not None and watch_task in done:
+            exit_code = EXIT_DEVICE_RETURNED
+            logger.warning(
+                "configured device(s) {} found; exiting so they are picked up "
+                "on restart", watch_task.result(),
+            )
+        else:
+            exit_code = EXIT_SCANNER_FAILED
+            failed = [a.name for a in scanner_agents if a.task in done]
+            logger.error(
+                "{} stopped; exiting with status {} so the service manager "
+                "can restart with the devices present now", failed, exit_code,
+            )
+            _arm_exit_deadline(exit_code, FAILURE_EXIT_GRACE_S)
     finally:
+        for t in (stop_task, watch_task):
+            if t is not None and not t.done():
+                t.cancel()
+                with suppress(asyncio.CancelledError):
+                    await t
         if inject_task is not None:
             inject_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
@@ -225,3 +316,4 @@ async def run_scan(
         for t in sink_tasks:
             with suppress(asyncio.CancelledError, Exception):
                 await t
+    return exit_code

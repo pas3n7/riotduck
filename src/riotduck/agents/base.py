@@ -54,5 +54,10 @@ class Agent(ABC):
             logger.exception("agent {} crashed: {}", self.name, e)
             raise
 
+    @property
+    def task(self) -> asyncio.Task | None:
+        """The agent's running task, once started."""
+        return self._task
+
     def should_stop(self) -> bool:
         return self._stop.is_set()

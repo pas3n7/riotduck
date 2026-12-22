@@ -475,6 +475,33 @@ storage:
   retain_events_days: 90
 ```
 
+### Running unattended
+
+`riotduck scan` exits with a non-zero status when it can no longer
+scan as configured, so a service manager can start it again with the
+devices present at that moment:
+
+| Status | Meaning |
+|---|---|
+| 0 | Clean shutdown (SIGINT/SIGTERM) |
+| 3 | No SDR found at start |
+| 4 | A scanner stopped: its SDR was unplugged or stopped answering (5 failed sweeps in a row) |
+| 5 | A device listed under `devices:` that was missing at start can now be seen (checked every 60 s) |
+
+With systemd, `Restart=on-failure` plus a delay avoids a tight loop
+while a device is away:
+
+```ini
+[Service]
+Restart=on-failure
+RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=300
+
+[Unit]
+StartLimitIntervalSec=0
+```
+
 ---
 
 ## CLI reference
