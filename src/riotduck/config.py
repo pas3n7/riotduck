@@ -24,6 +24,16 @@ class DeviceConfig(BaseModel):
     type: DeviceType = "auto"
     role: DeviceRole = "auto"
     antenna: str | None = None
+    # Names of the ranges this device sweeps. None (the default) means
+    # every configured range. Only applies to scan/auto devices.
+    ranges: list[str] | None = None
+
+    @field_validator("ranges")
+    @classmethod
+    def _ranges_not_empty(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None and not v:
+            raise ValueError("ranges must not be empty; omit it to sweep every range")
+        return v
 
 
 class GainConfig(BaseModel):
@@ -203,6 +213,22 @@ class Config(BaseModel):
         # predefined library. Must be called after the library is loaded.
         # We defer actual resolution to load_config() which has access
         # to the predefined set.
+        return self
+
+    @model_validator(mode="after")
+    def _check_device_ranges(self) -> Config:
+        # Unresolved `use:` references have no name yet; load_config()
+        # validates again once they are resolved.
+        if not all(isinstance(r, RangeConfig) for r in self.ranges):
+            return self
+        known = {r.name for r in self.ranges if isinstance(r, RangeConfig)}
+        for dev in self.devices:
+            unknown = [n for n in dev.ranges or [] if n not in known]
+            if unknown:
+                raise ValueError(
+                    f"device {dev.serial!r} lists unknown range(s) {unknown}; "
+                    f"configured ranges: {sorted(known)}"
+                )
         return self
 
 

@@ -25,6 +25,8 @@ class DeviceRecord:
     info: DeviceInfo
     role: str = "auto"
     antenna: str | None = None
+    # Range names this device is pinned to; None means every range.
+    ranges: list[str] | None = None
     held_by: str | None = None
     backend: SDRBackend | None = None
 
@@ -82,6 +84,7 @@ class DeviceManager:
                     continue
                 rec.role = cfg.role
                 rec.antenna = cfg.antenna
+                rec.ranges = list(cfg.ranges) if cfg.ranges is not None else None
 
     def list(self) -> list[DeviceRecord]:
         with self._lock:

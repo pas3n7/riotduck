@@ -424,6 +424,14 @@ Default color bounds are 5th/99th percentile; override with
 YAML, full schema documented in `specification.md` §13. Common knobs:
 
 ```yaml
+devices:
+  - serial: "00000001"
+    role: scan
+    ranges: [ism_433]         # optional; default is every range
+  - serial: "00000002"
+    role: scan
+    ranges: [ism_902_928]
+
 ranges:
   - use: ism_433              # reference predefined library
   - name: my_local_lpd
