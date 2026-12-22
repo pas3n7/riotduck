@@ -5,6 +5,8 @@
 
 # Leave devices empty to auto-discover and use whatever's plugged in.
 # Once you have specific serials, pin them here with explicit roles.
+# Roles: scan, analyze, auto (default), or ignore to leave a device
+# alone (for example one that rtl_433 is using).
 devices: []
 #   - serial: "00000001"
 #     type:   rtlsdr

@@ -28,7 +28,7 @@ from riotduck.bus import EventBus
 from riotduck.config import Config, RangeConfig, RangeRef
 from riotduck.dedup import EventTracker
 from riotduck.notify import build_sinks
-from riotduck.sdr.manager import DeviceManager
+from riotduck.sdr.manager import DeviceManager, DeviceRecord
 
 
 def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig]:
@@ -40,6 +40,17 @@ def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig
             raise RuntimeError(
                 f"unresolved range reference {it.use!r}; use load_config()"
             )
+    return out
+
+
+def usable_devices(devices: list[DeviceRecord]) -> list[DeviceRecord]:
+    """Drop devices configured with role "ignore", logging each one."""
+    out = []
+    for rec in devices:
+        if rec.role == "ignore":
+            logger.info("device {} has role ignore; not opening it", rec.info.serial)
+        else:
+            out.append(rec)
     return out
 
 
@@ -63,13 +74,18 @@ async def run_scan(
         logger.error("no ranges configured; nothing to scan")
         return
 
-    # Partition devices by role.
+    # Partition devices by role. Devices with role "ignore" are never
+    # opened, even by the fallback below.
     all_devices = manager.list()
-    analyze_devices = [r for r in all_devices if r.role == "analyze"]
-    scan_devices = [r for r in all_devices if r.role in ("scan", "auto")]
+    usable = usable_devices(all_devices)
+    if not usable:
+        logger.error("every discovered SDR has role ignore; nothing to scan with")
+        return
+    analyze_devices = [r for r in usable if r.role == "analyze"]
+    scan_devices = [r for r in usable if r.role in ("scan", "auto")]
     if not scan_devices and not analyze_devices:
         logger.warning("no role-tagged devices; using all discovered as scan")
-        scan_devices = all_devices
+        scan_devices = usable
     elif not scan_devices:
         logger.warning("no scan/auto devices; running capture-only mode")
 
