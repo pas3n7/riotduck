@@ -15,7 +15,9 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 DeviceType = Literal["rtlsdr", "hackrf", "auto"]
-DeviceRole = Literal["scan", "analyze", "auto"]
+# "ignore" leaves a discovered device alone, e.g. one another program
+# (rtl_433, a second riotduck) has open.
+DeviceRole = Literal["scan", "analyze", "auto", "ignore"]
 WindowKind = Literal["hann", "hamming", "blackman", "blackmanharris", "rect"]
 
 

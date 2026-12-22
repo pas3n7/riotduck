@@ -7,6 +7,8 @@
 # Once you have specific serials, pin them here with explicit roles.
 # `ranges` pins a scan device to the named ranges; leave it out and the
 # device sweeps every range.
+# Roles: scan, analyze, auto (default), or ignore to leave a device
+# alone (for example one that rtl_433 is using).
 devices: []
 #   - serial: "00000001"
 #     type:   rtlsdr
