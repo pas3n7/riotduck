@@ -1098,18 +1098,21 @@ def events_show(ctx: click.Context, detection_id: str, db_path: str | None) -> N
     conn.row_factory = sqlite3.Row
 
     rows = list(conn.execute(
-        "SELECT * FROM detections WHERE id = ? OR id LIKE ?",
+        "SELECT * FROM detections WHERE id = ? OR id LIKE ? ORDER BY ts",
         (detection_id, detection_id + "%"),
     ))
     if not rows:
         console.print(f"[red]no detection matching {detection_id!r}[/red] in {p}")
         sys.exit(1)
-    if len(rows) > 1:
-        console.print(f"[yellow]ambiguous prefix[/yellow] — {len(rows)} matches:")
-        for r in rows:
-            console.print(f"  - {r['id']}")
+    event_ids = sorted({r["id"] for r in rows})
+    if len(event_ids) > 1:
+        console.print(f"[yellow]ambiguous prefix[/yellow] — {len(event_ids)} matches:")
+        for eid in event_ids:
+            console.print(f"  - {eid}")
         sys.exit(1)
-    d = rows[0]
+    # An event has one row per appearance/disappearance; show the
+    # (first) appearance's measurements, then the event's history.
+    d = next((r for r in rows if r["type"] == "appearance"), rows[0])
     console.print(f"[bold]{d['id']}[/bold]  ({d['type']})")
     console.print(f"  when:       {_fmt_ts(d['ts'])}")
     console.print(f"  range:      {d['range_name']}")
@@ -1120,6 +1123,10 @@ def events_show(ctx: click.Context, detection_id: str, db_path: str | None) -> N
     console.print(f"  snr:        {d['snr_db']:.1f} dB")
     if d["iq_path"]:
         console.print(f"  iq:         {d['iq_path']}")
+    if len(rows) > 1:
+        console.print("  history:")
+        for r in rows:
+            console.print(f"    {_fmt_ts(r['ts'])}  {r['type']}")
 
     ids = list(conn.execute(
         "SELECT * FROM identifications WHERE detection_id = ? ORDER BY ts",

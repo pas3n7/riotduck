@@ -10,7 +10,10 @@ opaque-blob fields like rtl_433's `decoded` dict are stored as JSON
 text so we don't have to evolve the table per new decoder):
 
     detections (
-        id TEXT PRIMARY KEY,
+        row_id INTEGER PRIMARY KEY,
+        id TEXT NOT NULL,                    -- event id, shared by the
+                                             -- event's appearance(s) and
+                                             -- disappearance(s)
         type TEXT NOT NULL,                  -- 'appearance' | 'disappearance'
         ts REAL NOT NULL,
         range_name TEXT NOT NULL,
@@ -21,8 +24,14 @@ text so we don't have to evolve the table per new decoder):
         snr_db REAL NOT NULL,
         first_seen_ts REAL NOT NULL,
         last_seen_ts REAL NOT NULL,
-        iq_path TEXT
+        iq_path TEXT,
+        UNIQUE (id, type, ts)
     )
+
+    One row per published detection, so an event that appears and then
+    disappears has two rows. (Schema version 1 keyed rows on the event
+    id, so the disappearance replaced the appearance row and its power,
+    SNR and capture path; open_db() migrates such databases in place.)
 
     identifications (
         rowid INTEGER PRIMARY KEY,
@@ -75,13 +84,14 @@ from riotduck.config import NotifySink
 from riotduck.events import AnalysisReport, Detection, Identification
 from riotduck.notify.base import NotificationSink
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _RETENTION_SWEEP_INTERVAL_S = 3600.0
 
 _SCHEMA_SQL = [
     """
     CREATE TABLE IF NOT EXISTS detections (
-        id TEXT PRIMARY KEY,
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
         type TEXT NOT NULL,
         ts REAL NOT NULL,
         range_name TEXT NOT NULL,
@@ -92,7 +102,8 @@ _SCHEMA_SQL = [
         snr_db REAL NOT NULL,
         first_seen_ts REAL NOT NULL,
         last_seen_ts REAL NOT NULL,
-        iq_path TEXT
+        iq_path TEXT,
+        UNIQUE (id, type, ts)
     )
     """,
     """
@@ -121,12 +132,41 @@ _SCHEMA_SQL = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_detections_ts ON detections(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_detections_id ON detections(id)",
     "CREATE INDEX IF NOT EXISTS idx_detections_range ON detections(range_name)",
     "CREATE INDEX IF NOT EXISTS idx_ids_det ON identifications(detection_id)",
     "CREATE INDEX IF NOT EXISTS idx_ids_ts ON identifications(ts)",
     "CREATE INDEX IF NOT EXISTS idx_ar_det ON analysis_reports(detection_id)",
     "CREATE INDEX IF NOT EXISTS idx_ar_ts ON analysis_reports(ts)",
 ]
+
+
+_DETECTION_COLUMNS = (
+    "id, type, ts, range_name, device_serial, center_hz, bw_hz, "
+    "power_dbfs, snr_db, first_seen_ts, last_seen_ts, iq_path"
+)
+
+
+def _migrate_detections_v1(conn: sqlite3.Connection) -> None:
+    """Re-key a schema-1 detections table (id PRIMARY KEY) on row_id.
+
+    Existing rows are copied unchanged; rows that schema 1 already
+    overwrote cannot be recovered from the database itself.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(detections)")]
+    if not cols or "row_id" in cols:
+        return
+    n = conn.execute("SELECT count(*) FROM detections").fetchone()[0]
+    logger.info("migrating detections table to one row per detection ({} rows)", n)
+    with conn:
+        conn.execute("ALTER TABLE detections RENAME TO detections_v1")
+        conn.execute(_SCHEMA_SQL[0])
+        conn.execute(
+            f"INSERT INTO detections ({_DETECTION_COLUMNS}) "
+            f"SELECT {_DETECTION_COLUMNS} FROM detections_v1 ORDER BY ts"
+        )
+        # Drops the v1 indexes with it, so the new ones can be created.
+        conn.execute("DROP TABLE detections_v1")
 
 
 def open_db(path: Path | str) -> sqlite3.Connection:
@@ -140,6 +180,7 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     # sink is writing.
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    _migrate_detections_v1(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     for stmt in _SCHEMA_SQL:
         conn.execute(stmt)
@@ -148,12 +189,12 @@ def open_db(path: Path | str) -> sqlite3.Connection:
 
 
 def _insert_detection(conn: sqlite3.Connection, d: Detection) -> None:
-    # INSERT OR REPLACE so repeated dispatches of the same detection
-    # (e.g., the appearance/disappearance pair) idempotently update
-    # the row. Detection IDs are uuid hex per Detection.new().
+    # One row per detection. An event's appearance and disappearance
+    # share its id but differ in type and ts, so both are kept; an exact
+    # repeat of the same detection (same id, type, ts) is ignored.
     conn.execute(
         """
-        INSERT OR REPLACE INTO detections
+        INSERT OR IGNORE INTO detections
           (id, type, ts, range_name, device_serial, center_hz, bw_hz,
            power_dbfs, snr_db, first_seen_ts, last_seen_ts, iq_path)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
