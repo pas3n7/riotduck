@@ -74,6 +74,20 @@ class DeviceManager:
             self._records = seen
         return list(seen.values())
 
+    def probe_serials(self) -> set[str]:
+        """Serials currently enumerable, without touching the records.
+
+        Safe to call while devices are held: it only enumerates, so it
+        neither opens a device nor changes which agent holds what.
+        """
+        serials: set[str] = set()
+        for backend in self._backends:
+            try:
+                serials.update(info.serial for info in backend.discover())
+            except Exception as e:
+                logger.debug("probe on {} failed: {}", backend.name, e)
+        return serials
+
     def apply_device_configs(self, configs: Iterable[DeviceConfig]) -> None:
         """Apply user-supplied roles/antennas to discovered devices."""
         with self._lock:

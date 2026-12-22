@@ -75,8 +75,9 @@ def scan(
     """Run the continuous scan + detect + notify loop."""
     _apply_fake_env(fake_n, fake_profile)
     cfg = _resolve_config(ctx.obj.get("config_path"))
+    rc = 0
     try:
-        asyncio.run(run_scan(
+        rc = asyncio.run(run_scan(
             cfg,
             inject_detection_hz=inject_detection_hz,
             inject_after_s=inject_after_s,
@@ -84,6 +85,8 @@ def scan(
         ))
     except KeyboardInterrupt:
         pass
+    if rc:
+        sys.exit(rc)
 
 
 @main.command()

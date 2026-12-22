@@ -19,6 +19,14 @@ from typing import Iterator
 import numpy as np
 
 
+class DeviceLostError(RuntimeError):
+    """An SDR stopped answering: unplugged, re-enumerated or wedged.
+
+    The open handle cannot be recovered in-process; the device has to
+    be discovered and opened again.
+    """
+
+
 @dataclass(frozen=True)
 class DeviceInfo:
     serial: str

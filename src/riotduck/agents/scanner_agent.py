@@ -38,9 +38,18 @@ from riotduck.config import (
 from riotduck.dedup import EventTracker  # noqa: F401 — public re-export hint
 from riotduck.events import Detection, Topics
 from riotduck.scanner import Scanner, plan_sweep
+from riotduck.sdr.base import DeviceLostError
 from riotduck.sdr.manager import DeviceManager
 from riotduck.storage.baselines import baseline_path, load_baseline, save_baseline
 from riotduck.storage.sweeps import SweepRecorder
+
+# A sweep can fail once for a transient reason; this many failures in a
+# row means the device is gone (e.g. unplugged or re-enumerated after a
+# USB hub change) and the agent gives up with DeviceLostError.
+MAX_CONSECUTIVE_SWEEP_FAILURES = 5
+# Delay before retrying a failed sweep doubles from the base up to the cap.
+SWEEP_RETRY_BASE_S = 0.5
+SWEEP_RETRY_MAX_S = 8.0
 
 
 class ScannerAgent(Agent):
@@ -177,6 +186,7 @@ class ScannerAgent(Agent):
                 max((p.fft_size for p in plans), default=0),
             )
 
+            failures = 0
             while not self.should_stop():
                 for plan in plans:
                     if self.should_stop():
@@ -184,10 +194,38 @@ class ScannerAgent(Agent):
                     started = time.monotonic()
                     try:
                         frame = await self._run_in_device_thread(scanner.sweep, plan)
+                        if frame.power_dbfs.size == 0:
+                            # Every read came back empty: a reset or
+                            # re-enumerated dongle can do this instead of
+                            # raising.
+                            raise RuntimeError(
+                                f"no samples at any tune point of {plan.range_cfg.name}"
+                            )
                     except Exception as e:
-                        logger.exception("sweep failed for {}: {}", plan.range_cfg.name, e)
-                        await asyncio.sleep(0.5)
+                        failures += 1
+                        if failures == 1:
+                            logger.exception(
+                                "sweep failed for {}: {}", plan.range_cfg.name, e,
+                            )
+                        else:
+                            # One traceback is enough; a dead device would
+                            # otherwise repeat it for every sweep.
+                            logger.warning(
+                                "{}: sweep failed again for {} ({}/{}): {}",
+                                self.name, plan.range_cfg.name, failures,
+                                MAX_CONSECUTIVE_SWEEP_FAILURES, e,
+                            )
+                        if failures >= MAX_CONSECUTIVE_SWEEP_FAILURES:
+                            raise DeviceLostError(
+                                f"{self.device_serial}: {failures} consecutive "
+                                f"sweep failures; last: {e}"
+                            ) from e
+                        await asyncio.sleep(min(
+                            SWEEP_RETRY_BASE_S * 2 ** (failures - 1),
+                            SWEEP_RETRY_MAX_S,
+                        ))
                         continue
+                    failures = 0
 
                     await self.bus.publish(Topics.SWEEP_FRAME, frame)
 
