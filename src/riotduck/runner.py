@@ -3,9 +3,9 @@
 In v1 the wiring policy is simple:
 
 - For each discovered device with role in {scan, auto}, start a
-  ScannerAgent assigned the configured ranges. (Multi-device scanning
-  is naive in v1: each device sweeps every range. Smarter
-  partitioning lands in phase 4.)
+  ScannerAgent assigned the configured ranges. By default each device
+  sweeps every range; a device entry with `ranges:` sweeps only those
+  (see `assign_ranges`).
 - Notification sinks subscribe to the bus.
 - Ctrl-C / SIGTERM triggers a clean shutdown.
 """
@@ -28,7 +28,7 @@ from riotduck.bus import EventBus
 from riotduck.config import Config, RangeConfig, RangeRef
 from riotduck.dedup import EventTracker
 from riotduck.notify import build_sinks
-from riotduck.sdr.manager import DeviceManager
+from riotduck.sdr.manager import DeviceManager, DeviceRecord
 
 
 def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig]:
@@ -40,6 +40,33 @@ def _materialize_ranges(items: list[RangeConfig | RangeRef]) -> list[RangeConfig
             raise RuntimeError(
                 f"unresolved range reference {it.use!r}; use load_config()"
             )
+    return out
+
+
+def assign_ranges(
+    devices: list[DeviceRecord], ranges: list[RangeConfig]
+) -> dict[str, list[RangeConfig]]:
+    """Map each scan device's serial to the ranges it should sweep.
+
+    A device whose record has `ranges` set sweeps only those ranges; a
+    device without it sweeps every range. A range that ends up with no
+    device (its pinned device is missing, say) is added to every device
+    so the band is still covered, at the cost of sharing sweep time.
+    """
+    by_name = {r.name: r for r in ranges}
+    out: dict[str, list[RangeConfig]] = {}
+    for rec in devices:
+        names = rec.ranges if rec.ranges is not None else list(by_name)
+        out[rec.info.serial] = [by_name[n] for n in names if n in by_name]
+    covered = {r.name for assigned in out.values() for r in assigned}
+    orphans = [r for r in ranges if r.name not in covered]
+    if orphans and out:
+        logger.warning(
+            "no present device is assigned {}; sweeping on every scan device",
+            [r.name for r in orphans],
+        )
+        for assigned in out.values():
+            assigned.extend(orphans)
     return out
 
 
@@ -84,6 +111,13 @@ async def run_scan(
 
     # One EventTracker shared across all ScannerAgents so two SDRs
     # sweeping the same range fold matching detections into one event.
+    assigned_ranges = assign_ranges(scan_devices, ranges)
+    for rec in scan_devices:
+        logger.info(
+            "device {} sweeps {}",
+            rec.info.serial, [r.name for r in assigned_ranges[rec.info.serial]],
+        )
+
     shared_tracker = EventTracker(
         re_observation_s=config.orchestrator.re_observation_s,
         min_freq_tolerance_hz=config.detection.min_freq_tolerance_hz,
@@ -93,7 +127,7 @@ async def run_scan(
             bus=bus,
             manager=manager,
             device_serial=rec.info.serial,
-            ranges=ranges,
+            ranges=assigned_ranges[rec.info.serial],
             detect_cfg=config.detection,
             orch_cfg=config.orchestrator,
             captures_dir=config.storage.captures_dir,
